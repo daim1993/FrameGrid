@@ -1,0 +1,17 @@
+FrameGrid portable (no installer needed)
+
+1. Keep this whole folder somewhere permanent, for example C:\FrameGrid or your Desktop.
+2. Double-click FrameGrid.exe.
+3. When Windows Firewall asks, tick "Private networks" and click "Allow access".
+   This lets the PCs of the farm find each other.
+
+Updating an existing PC: let its current chunk finish, quit FrameGrid from the
+system tray, then extract the revised files into the existing FrameGrid folder.
+Keeping the same executable path preserves its Windows Firewall rule.
+App settings, the farm queue and rendered files stay in their existing locations.
+
+On the first start FrameGrid adds itself to the desktop and the Start menu, and adds
+"Render with FrameGrid" to the right-click menu of .aep .blend .max .uproject files.
+
+To remove it: switch off the right-click menu in Settings, quit FrameGrid from the tray icon,
+then delete this folder and the two FrameGrid shortcuts.

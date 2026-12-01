@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FrameGrid</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="booting">
+  <header id="titlebar">
+    <div class="brand">
+      <svg id="logo" viewBox="0 0 30 30" aria-hidden="true"></svg>
+      <span class="wordmark">FrameGrid</span>
+    </div>
+    <div class="farm-pill" id="farmPill" title="">
+      <span class="led" id="farmLed"></span>
+      <span id="farmPillText">Starting</span>
+    </div>
+    <div class="titlebar-spacer"></div>
+    <div class="win-controls">
+      <button class="win-btn" data-win="minimize" aria-label="Minimize"></button>
+      <button class="win-btn" data-win="maximize" aria-label="Maximize"></button>
+      <button class="win-btn close" data-win="close" aria-label="Close"></button>
+    </div>
+  </header>
+
+  <div id="shell">
+    <nav id="rail" aria-label="Views">
+      <button class="rail-btn active" data-view="queue"><i data-icon="queue"></i><span>Queue</span></button>
+      <button class="rail-btn" data-view="nodes"><i data-icon="rack"></i><span>Nodes</span></button>
+      <button class="rail-btn" data-view="settings"><i data-icon="sliders"></i><span>Settings</span></button>
+      <div class="rail-spacer"></div>
+      <button class="rail-new" id="newRenderBtn" title="New render (Ctrl+N)"><i data-icon="plus"></i><span>New render</span></button>
+    </nav>
+
+    <main id="main">
+      <section class="view active" id="view-queue" aria-label="Render queue">
+        <header class="view-head">
+          <div class="head-text">
+            <h1 id="farmTitle">Render queue</h1>
+            <p id="farmSub">Starting the farm…</p>
+          </div>
+          <div class="throughput" id="throughput">
+            <canvas id="spark" width="220" height="48"></canvas>
+            <div class="throughput-num"><b id="speedVal">0</b><span>frames per minute</span></div>
+            <div class="throughput-num small"><b id="todayVal">0</b><span>frames today</span></div>
+          </div>
+        </header>
+
+        <div id="dropHero" class="drop-hero" hidden>
+          <div class="hero-buckets" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+          <h2>Drop a project here to render it</h2>
+          <p>After Effects, Blender, 3ds Max and Unreal Engine projects. FrameGrid reads the scenes and frame range, splits the frames into chunks and sends them to every PC that has the software.</p>
+          <div class="hero-actions">
+            <button class="btn primary" id="heroOpenBtn"><i data-icon="folder"></i>Choose a project</button>
+          </div>
+          <div class="hero-engines" id="heroEngines"></div>
+        </div>
+
+        <div class="jobs-toolbar" id="jobsToolbar" hidden>
+          <span id="jobsCount"></span>
+          <button class="btn ghost small" id="clearFinishedBtn"><i data-icon="sweep"></i>Clear finished</button>
+        </div>
+        <div id="jobs" class="jobs"></div>
+      </section>
+
+      <section class="view" id="view-nodes" aria-label="Render nodes">
+        <header class="view-head">
+          <div class="head-text">
+            <h1>Nodes</h1>
+            <p id="nodesSub">PCs that render for this farm.</p>
+          </div>
+        </header>
+        <div id="nodesList" class="nodes-list"></div>
+        <div class="add-node-help">
+          <h3>Add another PC</h3>
+          <p>Install FrameGrid on it and open it. It finds this farm on the network by itself. If it does not show up within a minute, allow FrameGrid through Windows Firewall on both PCs, or enter this address in its settings: <b id="managerAddress"></b></p>
+        </div>
+      </section>
+
+      <section class="view" id="view-settings" aria-label="Settings">
+        <header class="view-head">
+          <div class="head-text">
+            <h1>Settings</h1>
+            <p>Changes to the farm settings restart the connection.</p>
+          </div>
+          <button class="btn primary" id="saveSettingsBtn"><i data-icon="check"></i>Save changes</button>
+        </header>
+        <form id="settingsForm" class="settings" autocomplete="off"></form>
+      </section>
+    </main>
+
+    <aside id="rack" aria-label="Nodes at a glance">
+      <div class="rack-head"><h2>Nodes</h2><span id="rackCount"></span></div>
+      <div id="rackList" class="rack-list"></div>
+      <div class="this-pc" id="thisPc"></div>
+    </aside>
+  </div>
+
+  <div id="drawerScrim" class="scrim"></div>
+  <section id="drawer" class="drawer" aria-label="New render" aria-hidden="true">
+    <header class="drawer-head">
+      <div class="engine-slug" id="drawerSlug">?</div>
+      <div class="drawer-title">
+        <h2 id="drawerTitle">New render</h2>
+        <p id="drawerFile">Choose a project file to start</p>
+      </div>
+      <button class="icon-btn" id="drawerClose" aria-label="Close"><i data-icon="x"></i></button>
+    </header>
+    <div class="drawer-body" id="drawerBody"></div>
+    <footer class="drawer-foot">
+      <p id="drawerHint"></p>
+      <button class="btn primary big" id="submitBtn" disabled><i data-icon="play"></i><span>Render</span></button>
+    </footer>
+  </section>
+
+  <div id="dropOverlay" aria-hidden="true">
+    <div class="drop-frame">
+      <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+      <div class="drop-text">
+        <b>Drop to render</b>
+        <span>.aep .blend .max .uproject</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="searchOverlay" aria-live="polite">
+    <div class="search-box">
+      <div class="scan" aria-hidden="true"><span></span><span></span><span></span></div>
+      <h2 id="searchTitle">Looking for the farm</h2>
+      <p id="searchText">Checking the network for a FrameGrid manager.</p>
+      <div class="search-actions" id="searchActions"></div>
+    </div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script src="icons.js"></script>
+  <script src="grid.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
