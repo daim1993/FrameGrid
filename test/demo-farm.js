@@ -29,7 +29,7 @@ for (const name of ['RENDER-02', 'RENDER-03', 'WORKSTATION-04']) {
   const peer = new PeerServer({ dataDir: dir, getToken: () => '', getCacheRoot: () => settings.value('cacheDir'), getLocate: () => ({ enabled: true, searchDirs: name === 'RENDER-02' ? demoSearch : [] }) });
   peer.start(peerPort);
   peerPort += 10;
-  new RenderNode({ settings, registry, dataDir: dir, version: '2.2.0', resolveManager: async () => url, peer }).start();
+  new RenderNode({ settings, registry, dataDir: dir, version: '2.4.0', resolveManager: async () => url, peer }).start();
 }
 
 async function post(route, body) {

@@ -52,6 +52,181 @@ function item(type, name, children = []) {
   return list('Item', [riffChunk('idta', idta), riffChunk('Utf8', Buffer.from(name, 'utf8')), ...children]);
 }
 
+/** After Effects without the right templates, played by test/fake-ae.js. */
+async function afterEffectsTests() {
+  if (process.platform === 'win32') return; // the stand-in is a script, Windows would need a real .exe
+  const { runTask } = require('../src/core/runner');
+  const templates = require('../src/engines/ae-templates');
+  const { findFfmpeg } = require('../src/core/encoder');
+  const { spawnSync } = require('child_process');
+  const ff = findFfmpeg('');
+  process.env.FAKE_AE_FFMPEG = ff;
+  const T = (format, channels = 0, color = 1, depth = channels ? 32 : 24, more = {}) => ({ format, channels, color, depth, ...more });
+  const standard = { 'High Quality': T('QuickTime'), 'High Quality with Alpha': T('QuickTime', 1), 'Multi-Machine Sequence': T('Photoshop Sequence', 1), 'TIFF Sequence with Alpha': T('TIFF Sequence', 1), '_HIDDEN X-Factor 8': T('TIFF Sequence', 1) };
+  let n = 0;
+  const pc = (list, more = {}) => {
+    const dir = path.join(tmp, `ae%pc ${n += 1}`); // % and a space: both have special meanings somewhere
+    fs.mkdirSync(dir, { recursive: true });
+    for (const exe of ['aerender.exe', 'AfterFX.com']) fs.writeFileSync(path.join(dir, exe), `#!${process.execPath}\n${fs.readFileSync(path.join(__dirname, 'fake-ae.js'), 'utf8')}`, { mode: 0o755 });
+    const file = path.join(dir, 'state.json');
+    fs.writeFileSync(file, JSON.stringify({ templates: list, ...more }));
+    const install = { path: path.join(dir, 'aerender.exe'), afterfx: path.join(dir, 'AfterFX.com'), version: 'fake' };
+    return {
+      dir, install, state: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+      change: (fn) => { const s = JSON.parse(fs.readFileSync(file, 'utf8')); fn(s); fs.writeFileSync(file, JSON.stringify(s)); },
+      render: async (format, extra = {}) => {
+        const out = path.join(dir, `out-${format}-${n += 1}`);
+        const messages = [];
+        const settings = new Settings(path.join(dir, 'data'));
+        const movie = /^m/.test(format);
+        const res = await runTask({
+          job: { id: 'j', name: 'Test', engine: 'aftereffects', project: __filename, format, kind: movie ? 'movie' : 'sequence', params: { comp: 'Main', ...extra }, output: { dir: out, prefix: 'f_', pad: 5 } },
+          task: movie ? { id: 't', start: null, end: null } : { id: 't', start: 9, end: 12 },
+          registry: { engine: () => ENGINES.aftereffects, pick: () => install, resourcesDir: '' },
+          settings, dataDir: path.join(dir, 'data'), log: (level, m) => messages.push(`${level}: ${m}`), control: {},
+        });
+        return { ...res, out, messages, files: fs.existsSync(out) ? fs.readdirSync(out).sort() : [] };
+      },
+    };
+  };
+  const four = (ext) => [9, 10, 11, 12].map((i) => `f_${String(i).padStart(5, '0')}.${ext}`);
+  const pixels = (file, fmt) => {
+    const r = spawnSync(ff, ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', fmt, 'pipe:1']);
+    assert.strictEqual(r.status, 0, String(r.stderr));
+    return r.stdout;
+  };
+  const near = (actual, expected, by, label) => expected.forEach((v, i) => assert.ok(Math.abs(actual[i] - v) <= by, `${label}: ${[...actual]} instead of ${expected}`));
+  const left = 0; const right = 63;
+  const px = (buf, i, size = 4) => buf.subarray(i * size, i * size + size);
+
+  await test('after effects setup script is plain ES3 without risky constructs', () => {
+    const js = templates.script('C:\\Users\\Jo "x"\\$& result.json');
+    new (require('vm').Script)(js);
+    assert.ok(js.includes('C:\\\\Users\\\\Jo \\"x\\"\\\\$& result.json'));
+    assert.ok(!/\b(let|const|class)\s|=>|`|JSON\.|\.forEach|\.indexOf|\.map\(|\.trim\(|,\s*[\]}]/.test(js.replace(/\/\/.*$/gm, '')));
+    assert.ok(!js.includes('"Format":') && !/set\("Format"/.test(js));
+  });
+
+  await test('after effects without PNG template: PNG, PNG + alpha and JPEG still come out right', async () => {
+    const p = pc(standard);
+    const png = await p.render('png');
+    assert.strictEqual(png.status, 'done', png.error);
+    assert.strictEqual(png.ext, 'png');
+    assert.deepStrictEqual(png.files, four('png'));
+    near(px(pixels(path.join(png.out, png.files[0]), 'rgba'), left), [200, 100, 50, 255], 0, 'png');
+    near(px(pixels(path.join(png.out, png.files[0]), 'rgba'), right), [100, 50, 25, 255], 1, 'png on black');
+    const a = await p.render('png_alpha');
+    assert.deepStrictEqual(a.files, four('png'));
+    near(px(pixels(path.join(a.out, a.files[3]), 'rgba'), right), [200, 100, 50, 128], 1, 'png alpha is straight');
+    const jpg = await p.render('jpg');
+    assert.deepStrictEqual(jpg.files, four('jpg'));
+    near(px(pixels(path.join(jpg.out, jpg.files[0]), 'rgb24'), left, 3), [200, 100, 50], 4, 'jpg');
+    const s = p.state();
+    assert.strictEqual(s.launches, 1, 'After Effects is opened once per PC');
+    assert.ok(s.quit && s.templates['FrameGrid TIFF'] && s.templates['FrameGrid TIFF Float'] && !s.templates['FrameGrid PNG']);
+    assert.deepStrictEqual(s.renders, ['FrameGrid TIFF RGB', 'FrameGrid TIFF', 'FrameGrid TIFF RGB']);
+  });
+
+  await test('after effects EXR through 32-bit TIFF keeps values above white', async () => {
+    const p = pc(standard);
+    const r = await p.render('exr');
+    assert.strictEqual(r.status, 'done', r.error);
+    assert.deepStrictEqual(r.files, four('exr'));
+    assert.strictEqual(frames.isComplete(path.join(r.out, r.files[0])), true);
+    const raw = pixels(path.join(r.out, r.files[0]), 'gbrapf32le');
+    const at = (plane, i) => raw.readFloatLE((plane * 64 * 40 + i) * 4);
+    near([at(2, left), at(0, left), at(1, left), at(3, left)], [2.5, 0.25, 0.125, 1], 0.001, 'exr');
+    near([at(2, 64 * 39 + right), at(3, 64 * 39 + right)], [2.5 * 128 / 255, 128 / 255], 0.001, 'exr premultiplied');
+    assert.ok(!r.messages.some((m) => m.startsWith('warn')), r.messages.join('\n'));
+    const plain = await pc(standard, { silent: true }).render('exr'); // only 8-bit colors: says so
+    const eight = pixels(path.join(plain.out, plain.files[0]), 'gbrapf32le');
+    near([eight.readFloatLE(2 * 64 * 40 * 4), eight.readFloatLE(3 * 64 * 40 * 4)], [200 / 255, 1], 0.0006, '8-bit exr');
+    assert.ok(plain.messages.some((m) => /^warn: .*8\/16-bit/.test(m)), plain.messages.join('\n'));
+  });
+
+  await test('after effects: a PNG template of the user becomes the FrameGrid template', async () => {
+    const p = pc({ ...standard, 'half size png': T('PNG Sequence', 1, 1, 32, { resize: true }), 'my png': T('PNG Sequence', 1, 0) });
+    const r = await p.render('png');
+    assert.deepStrictEqual(r.files, four('png'));
+    assert.deepStrictEqual(p.state().renders, ['FrameGrid PNG']);
+    assert.deepStrictEqual(p.state().templates['FrameGrid PNG'], { format: 'PNG Sequence', channels: 0, color: 0, depth: 24, resize: false });
+  });
+
+  await test('after effects: templates lost after the setup are made again during the render', async () => {
+    const p = pc(standard);
+    await p.render('png');
+    p.change((s) => { for (const k of Object.keys(s.templates)) if (k.startsWith('FrameGrid')) delete s.templates[k]; });
+    const marker = path.join(p.dir, 'data', 'ae-templates', fs.readdirSync(path.join(p.dir, 'data', 'ae-templates')).find((f) => /^\w{10}\.json$/.test(f)));
+    fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker, 'utf8')), at: Date.now() - 3600000 }));
+    const r = await p.render('png');
+    assert.strictEqual(r.status, 'done', r.error);
+    assert.strictEqual(p.state().launches, 2);
+    assert.strictEqual(p.state().renders.at(-1), 'FrameGrid TIFF RGB');
+  });
+
+  await test('after effects: setup impossible, TIFF template deleted: goes on until something works', async () => {
+    const p = pc({ 'Multi-Machine Sequence': T('Photoshop Sequence', 1) }, { silent: true });
+    const r = await p.render('png');
+    assert.strictEqual(r.status, 'done', r.error);
+    assert.deepStrictEqual(r.files, four('png'));
+    assert.deepStrictEqual(p.state().renders, ['TIFF Sequence with Alpha', 'Multi-Machine Sequence']);
+    const again = await p.render('png');
+    assert.strictEqual(again.status, 'done');
+    assert.strictEqual(p.state().renders.length, 3, 'remembers which template is missing');
+    assert.ok(p.state().launches <= 2, 'does not open After Effects for every chunk');
+  });
+
+  await test('after effects: scripts may not write files: the exit code is enough', async () => {
+    const p = pc(standard, { noWrite: true });
+    const r = await p.render('png_alpha');
+    assert.strictEqual(r.status, 'done', r.error);
+    assert.deepStrictEqual(p.state().renders, ['FrameGrid TIFF']);
+    assert.ok(p.state().quit);
+  });
+
+  await test('after effects open on the PC: nothing is started in it, frames still render', async () => {
+    const p = pc(standard);
+    const data = path.join(p.dir, 'data');
+    const report = await templates.setup(p.install, data, noLog, { deps: { isOpen: async () => true } });
+    assert.ok(report.open && !p.state().launches);
+    assert.strictEqual(templates.readReport(p.install, data), null, 'tried again when it is closed');
+    p.change((s) => { s.busy = true; });
+    const late = await templates.setup(p.install, data, noLog, { deps: { isOpen: async () => false } });
+    assert.ok(late.open && !p.state().closedUserProject, 'the project of the user stays open');
+    assert.strictEqual((await p.render('png')).status, 'done');
+  });
+
+  await test('after effects without H.264 template makes the MP4 from QuickTime, with sound', async () => {
+    const p = pc(standard);
+    const r = await p.render('mp4');
+    assert.strictEqual(r.status, 'done', r.error);
+    assert.deepStrictEqual(r.files, ['f.mp4']);
+    const info = spawnSync(ff, ['-i', path.join(r.out, 'f.mp4')], { encoding: 'utf8' }).stderr;
+    assert.ok(/Video: h264/.test(info) && /Audio: aac/.test(info), info);
+    const mov = await p.render('mov_alpha');
+    assert.deepStrictEqual(mov.files, ['f.mov']);
+  });
+
+  await test('after effects: own template missing is explained, wrong file ending is corrected', async () => {
+    const p = pc({ ...standard, Mine: T('JPEG Sequence') });
+    const bad = await p.render('custom', { omTemplate: 'Nope' });
+    assert.strictEqual(bad.status, 'failed');
+    assert.ok(/exactly the same name/.test(bad.error), bad.error);
+    assert.strictEqual(p.state().renders.length, 1);
+    const good = await p.render('custom', { omTemplate: 'Mine' });
+    assert.deepStrictEqual(good.files, four('jpg'));
+    const none = await pc({}, { silent: true }).render('tif');
+    assert.ok(none.status === 'failed' && /template/i.test(none.error), none.error);
+  });
+
+  await test('after effects: only real template errors count as template errors', () => {
+    assert.ok(templates.isTemplateError('aerender ERROR: No output module template was found with the given name.'));
+    assert.ok(!templates.isTemplateError('aerender ERROR: No render settings template was found with the given name.'));
+    assert.ok(!templates.isTemplateError('After Effects error: Unable to open file E:\\Templates\\a.aep.'));
+    assert.ok(!templates.isTemplateError('aerender ERROR: No comp was found with the given name.'));
+  });
+}
+
 (async () => {
   console.log('\nUnit tests');
 
@@ -171,6 +346,8 @@ function item(type, name, children = []) {
     assert.ok(a[a.indexOf('-output') + 1].endsWith('frame_[#####].tif'));
     assert.strictEqual(ENGINES.aftereffects.checkOutput(['aerender ERROR: No comp was found with the given name.'], 0), 'aerender ERROR: No comp was found with the given name.');
   });
+
+  await afterEffectsTests();
 
   await test('3ds max and unreal command lines', () => {
     const max = ENGINES.max.build({ job: { project: 'C:\\p\\a.max', format: 'exr', params: { camera: 'Cam01' } }, task: { start: 1, end: 5 }, install: { path: 'C:\\Max\\3dsmaxcmd.exe' }, stageDir: 'C:\\stage' });
@@ -602,6 +779,20 @@ function item(type, name, children = []) {
     }
   });
 
+  await test('sync: the PC that has the frames makes the MP4 and the job is finished after that', async () => {
+    const { node } = syncNodes['SYNC-A'];
+    const encoded = [];
+    node.encoder = { encode: async (job) => { encoded.push(job.id); return { file: '/x/city.mp4' }; } };
+    const { job } = await submitSync({ name: 'sync-mp4', end: 4, chunk: 4, home: { name: 'SYNC-A', url: homePeer.url().replace(/\/\/[^:]+:/, '//127.0.0.1:') }, encode: { enabled: true, fps: 25 } });
+    const j = await waitFor(async () => {
+      const x = (await api3('GET', '/api/state')).data.jobs.find((y) => y.id === job.id);
+      return x.encode.status === 'done' ? x : null;
+    }, 20000, 'MP4 reported');
+    assert.strictEqual(j.status, 'done');
+    assert.strictEqual(j.encode.file, '/x/city.mp4');
+    assert.deepStrictEqual(encoded, [job.id]);
+  });
+
   await test('sync: a new node gets the files from other nodes when the submitting PC cannot send them', async () => {
     homePeer.shares.clear(); // the submitting PC no longer serves files (frames can still come back)
     await makeSyncNode('SYNC-C', port3 + 30);
@@ -621,6 +812,356 @@ function item(type, name, children = []) {
   }
   homePeer.stop();
   m3.stop();
+
+  // ---------------------------------------------------------------- robustness
+  console.log('\nRobustness tests');
+  const { readJsonSafe, writeJsonAtomic } = require('../src/core/util');
+  const { runTask } = require('../src/core/runner');
+  const { Farm } = require('../src/core/farm');
+  const { Encoder, findFfmpeg } = require('../src/core/encoder');
+
+  await test('a damaged queue file is restored from the last good copy', () => {
+    const dir = path.join(tmp, 'damaged');
+    const a = new Manager({ dataDir: dir, log: noLog });
+    const job = a.createJob({ engine: 'blender', project: __filename, start: 1, end: 5, output: { dir: tmp } });
+    a.save(true);
+    a.save(true); // the second save keeps the first as .bak
+    a.jobs = [];
+    fs.writeFileSync(a.file, '{"jobs":[{"id":"x'); // power cut in the middle of a write
+    const warnings = [];
+    const b = new Manager({ dataDir: dir, log: (level, m) => warnings.push(m) });
+    assert.deepStrictEqual(b.jobs.map((j) => j.id), [job.id]);
+    assert.ok(warnings.some((w) => /restored/.test(w)));
+    assert.ok(fs.existsSync(`${b.file}.damaged`));
+    b.save(true);
+    assert.strictEqual(readJsonSafe(b.file).data.jobs.length, 1);
+  });
+
+  await test('settings: wrong types and a damaged file fall back to safe values', () => {
+    const dir = path.join(tmp, 'bad-settings');
+    writeJsonAtomic(path.join(dir, 'settings.json'), { pathMaps: 'x', port: 99999999, role: 'boss', stallMinutes: -5, farmName: 'Studio', enginePaths: [] });
+    const s = new Settings(dir).get();
+    assert.deepStrictEqual([s.pathMaps, s.port, s.role, s.stallMinutes, s.farmName, s.enginePaths], [[], 47800, 'auto', 0, 'Studio', {}]);
+  });
+
+  await test('jobs: impossible ranges and file names are refused, huge ranges stay manageable', () => {
+    const m = new Manager({ dataDir: path.join(tmp, 'limits'), log: noLog });
+    const base = { engine: 'blender', project: __filename, output: { dir: tmp } };
+    assert.throws(() => m.createJob({ ...base, start: 1, end: 2e9 }), /Check the frame range/);
+    assert.throws(() => m.createJob({ ...base, start: 1, end: 2, output: { dir: tmp, prefix: '..\\..\\evil' } }), /File names cannot/);
+    assert.ok(m.createJob({ ...base, start: 1, end: 100000, chunk: 1 }).tasks.length <= 5000);
+    m.stop();
+  });
+
+  await test('a finished job cannot be cancelled, and bad "missing" ranges are ignored', () => {
+    const m = new Manager({ dataDir: path.join(tmp, 'edge'), log: noLog });
+    m.heartbeat({ name: 'N', engines: { blender: {} } });
+    const { id } = m.createJob({ engine: 'blender', project: __filename, start: 1, end: 10, chunk: 10, output: { dir: tmp } });
+    let t = m.claim({ name: 'N' }).task;
+    m.finish(t.id, { name: 'N', attempt: 1, status: 'partial', frames: 8, missing: [[9, 500], ['x', null]] });
+    const queued = m.findJob(id).tasks.filter((x) => x.status === 'queued');
+    assert.deepStrictEqual(queued.map((x) => [x.start, x.end]), [[9, 10]]);
+    t = m.claim({ name: 'N' }).task;
+    m.finish(t.id, { name: 'N', attempt: t.attempt, status: 'done', frames: 2 });
+    assert.strictEqual(m.findJob(id).status, 'done');
+    m.jobAction(id, 'cancel');
+    assert.strictEqual(m.findJob(id).status, 'done');
+    m.stop();
+  });
+
+  await test('two PCs with the same name are told apart; every PC keeps its colour', () => {
+    const m = new Manager({ dataDir: path.join(tmp, 'names'), log: noLog });
+    m.heartbeat({ name: 'PC', instance: 'a', ip: '10.0.0.1' });
+    assert.throws(() => m.heartbeat({ name: 'PC', instance: 'b', ip: '10.0.0.2' }), (e) => e.status === 409);
+    m.heartbeat({ name: 'PC', instance: 'c', ip: '10.0.0.1' }); // the same PC after a restart
+    m.heartbeat({ name: 'AAA', instance: 'd', ip: '10.0.0.3' });
+    assert.deepStrictEqual(Object.fromEntries(m.state().workers.map((w) => [w.name, w.color])), { PC: 0, AAA: 1 });
+    m.stop();
+  });
+
+  await test('a project with 40,000 files can be submitted (file list over 4 MB)', async () => {
+    const m = new Manager({ dataDir: path.join(tmp, 'big'), log: noLog });
+    await m.start({ port: port + 160, token: '', farmName: 'Big' });
+    const post = (route, body) => fetch(`http://127.0.0.1:${port + 160}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const files = Array.from({ length: 40000 }, (_, i) => ({ id: i.toString(16).padStart(24, '0'), path: `D:\\Unreal\\AfterHours\\Content\\City\\Downtown\\Meshes\\SM_Building_${i}.uasset`, size: 1, mtimeMs: 1 }));
+    const body = JSON.stringify({ engine: 'unreal', project: 'D:\\a.uproject', start: 1, end: 2, output: { dir: tmp }, transfer: 'sync', home: { name: 'H', url: 'http://10.0.0.9:47802' }, manifest: { project: files[0].id, files } });
+    assert.ok(body.length > 5e6);
+    const res = await post('/api/jobs', body);
+    assert.strictEqual(res.status, 201);
+    assert.strictEqual((await res.json()).manifestInfo.files, 40000);
+    const tooBig = await post('/api/nodes/heartbeat', JSON.stringify({ name: 'x'.repeat(5e6) }));
+    assert.strictEqual(tooBig.status, 413, 'a clear answer instead of a dropped connection');
+    assert.strictEqual((await fetch(`http://127.0.0.1:${port + 160}/api/%E0%A4%A`)).status, 400);
+    m.stop();
+  });
+
+  await test('half-written images are recognised', () => {
+    const file = (name, buf) => { const f = path.join(tmp, name); fs.writeFileSync(f, buf); return f; };
+    const good = fs.readFileSync(path.join(out1, 'shot_00001.png'));
+    assert.strictEqual(frames.isComplete(file('ok.png', good)), true);
+    assert.strictEqual(frames.isComplete(file('cut.png', good.subarray(0, good.length - 40))), false);
+    const attr = (n, t, v) => { const l = Buffer.alloc(4); l.writeUInt32LE(v.length); return Buffer.concat([Buffer.from(`${n}\0${t}\0`), l, v]); };
+    const exr = (offset) => { const o = Buffer.alloc(8); o.writeBigUInt64LE(BigInt(offset)); return Buffer.concat([Buffer.from([0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]), attr('compression', 'compression', Buffer.from([0])), Buffer.from([0]), o, Buffer.alloc(200)]); };
+    assert.strictEqual(frames.isComplete(file('ok.exr', exr(60))), true);
+    assert.strictEqual(frames.isComplete(file('cut.exr', exr(0))), false);
+    assert.strictEqual(frames.isComplete(file('x.tga', Buffer.alloc(50))), null);
+  });
+
+  // one chunk run directly, with the fake engine told to misbehave
+  const runMock = async (name, env, params = {}, set = {}) => {
+    const dir = path.join(tmp, `run-${name}`);
+    const settings = new Settings(dir);
+    settings.set(set);
+    const registry = new EngineRegistry({ settings, dataDir: dir, log: noLog });
+    Object.assign(process.env, env);
+    try {
+      const out = path.join(dir, 'out');
+      const result = await runTask({ job: { id: name, name, engine: 'blender', format: 'png', kind: 'sequence', project: __filename, params: { mockDelay: 10, ...params }, output: { dir: out, prefix: 'f_', pad: 5 } }, task: { id: name, start: 1, end: 6 }, registry, settings, dataDir: dir, log: noLog, control: {} });
+      return { result, files: fs.existsSync(out) ? fs.readdirSync(out).sort() : [] };
+    } finally {
+      for (const k of Object.keys(env)) delete process.env[k];
+    }
+  };
+
+  await test('a frame cut off by a crash is rendered again, not delivered', async () => {
+    const { result, files } = await runMock('cut', { MOCK_CUT: '1' }, { mockFailAt: 4 });
+    assert.strictEqual(result.status, 'partial');
+    assert.deepStrictEqual(result.missing, [[4, 6]]);
+    assert.deepStrictEqual(files, ['f_00001.png', 'f_00002.png', 'f_00003.png']);
+  });
+
+  await test('a render that hangs is stopped and reported', async () => {
+    const { result } = await runMock('hang', { MOCK_HANG: '1', FRAMEGRID_STALL_MS: '2000' });
+    assert.strictEqual(result.status, 'failed');
+    assert.match(result.error, /stopped responding/);
+  });
+
+  await test('a helper process left behind by the render program does not block the chunk', async () => {
+    const t0 = Date.now();
+    const { result, files } = await runMock('orphan', { MOCK_ORPHAN: '1' });
+    assert.strictEqual(result.status, 'done');
+    assert.strictEqual(files.length, 6);
+    assert.ok(Date.now() - t0 < 20000);
+  });
+
+  await test('settings changed while the farm is still starting are applied, one manager at the end', async () => {
+    const dir = path.join(tmp, 'serial');
+    const settings = new Settings(dir);
+    settings.set({ role: 'manager', port: port + 170, renderLocally: false, farmName: 'One' });
+    const registry = new EngineRegistry({ settings, dataDir: dir, log: noLog });
+    const farm = new Farm({ settings, dataDir: dir, version: 'test', registry, log: noLog });
+    const first = farm.start();
+    settings.set({ farmName: 'Two' });
+    const again = farm.restart();
+    settings.set({ farmName: 'Three', port: port + 171 });
+    await Promise.all([first, again, farm.restart()]);
+    assert.strictEqual(farm.manager.farmName, 'Three');
+    assert.strictEqual(farm.port, port + 171);
+    await assert.rejects(fetch(`http://127.0.0.1:${port + 170}/api/ping`), 'the first manager is gone');
+    await farm.stop();
+    farm.peer.stop();
+  });
+
+  await test('sync: refused uploads get a clear answer; accents and symbols in file names work', async () => {
+    const dir = path.join(tmp, 'upload');
+    const peer = new PeerServer({ dataDir: path.join(tmp, 'upload-data'), getToken: () => '', log: noLog });
+    await peer.start(port + 180);
+    peer.addHomeJob('j1', { dir, prefix: '' });
+    const put = (job, name, size = 10) => fetch(`http://127.0.0.1:${peer.port}/fg/frame/${job}/${encodeURIComponent(name)}`, { method: 'PUT', body: Buffer.alloc(size, 1) });
+    assert.strictEqual((await put('unknown', 'a.png', 8e6)).status, 404);
+    assert.strictEqual((await put('j1', 'مشهد & café_00001.png')).status, 200);
+    for (const bad of ['..\\x.png', 'a/b.png', 'c:x.png', '.hidden', 'x.']) assert.strictEqual((await put('j1', bad)).status, 400, bad);
+    assert.deepStrictEqual(fs.readdirSync(dir), ['مشهد & café_00001.png']);
+    assert.throws(() => peer.checkOutput(path.join(__filename, 'no')), /Cannot write/);
+    peer.stop();
+  });
+
+  await test('3ds Max: asset paths are found across read blocks and at odd positions', () => {
+    const { maxWanted } = require('../src/sync/deps');
+    const f = path.join(tmp, 'big.max');
+    const block = 16 * 1024 * 1024;
+    const buf = Buffer.alloc(block + 1000);
+    buf.write('C:\\tex\\wood.png', 1001, 'utf16le');
+    buf.write('C:\\tex\\border.exr', block - 10, 'utf16le');
+    fs.writeFileSync(f, buf);
+    assert.deepStrictEqual(maxWanted(f).map((w) => w.p).filter((p) => /^C:\\tex\\(wood\.png|border\.exr)$/.test(p)).sort(), ['C:\\tex\\border.exr', 'C:\\tex\\wood.png']);
+    fs.rmSync(f);
+  });
+
+  if (findFfmpeg('')) {
+    await test('MP4: a % in the folder name works and a failed run never leaves a broken MP4', async () => {
+      const dir = path.join(tmp, '100% final');
+      fs.cpSync(out1, dir, { recursive: true });
+      const enc = new Encoder({ log: noLog });
+      const job = { name: 'x', start: 1, outputExt: 'png', output: { dir, prefix: 'shot_', pad: 5 }, encode: { fps: 25 } };
+      const { file } = await enc.encode(job);
+      const { size } = fs.statSync(file);
+      assert.ok(size > 500);
+      await assert.rejects(enc.encode({ ...job, start: 5000 }));
+      assert.strictEqual(fs.statSync(file).size, size);
+      assert.ok(!fs.readdirSync(dir).some((f) => f.endsWith('.part')));
+    });
+  }
+
+  // ---------------------------------------------------------------- updates
+  console.log('\nUpdate tests (with a stand-in for GitHub)');
+  const http = require('http');
+  const crypto = require('crypto');
+  const { Updater, compareVersions } = require('../src/core/updater');
+  const hub = { version: '2.5.0', repo: 200, release: 200, token: '', cutAt: 0, damage: false, digest: true, hits: [], storageAuth: [] };
+  const setup = crypto.randomBytes(3e6);
+  const sum = crypto.createHash('sha256').update(setup).digest('hex');
+  // GitHub sends downloads on to another server, which must not get our token
+  const storage = http.createServer((req, res) => {
+    hub.storageAuth.push(req.headers.authorization || null);
+    const from = Number((req.headers.range || '').match(/bytes=(\d+)-/)?.[1] || 0);
+    hub.hits.push(from);
+    const data = hub.damage ? Buffer.alloc(setup.length, 7) : setup;
+    res.writeHead(from ? 206 : 200, { 'content-length': data.length - from });
+    if (hub.cutAt && from < hub.cutAt) {
+      res.write(data.subarray(from, hub.cutAt));
+      setTimeout(() => res.destroy(), 80);
+    } else res.end(data.subarray(from));
+  });
+  const github = http.createServer((req, res) => {
+    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (hub.token && req.headers.authorization !== `Bearer ${hub.token}`) return json(404, { message: 'Not Found' });
+    const base = `http://127.0.0.1:${github.address().port}/assets`;
+    if (req.url === '/repos/me/app') return json(hub.repo, {});
+    if (req.url === '/repos/me/app/releases/latest') {
+      return json(hub.release, { tag_name: `v${hub.version}`, body: 'Faster\nand better', assets: [{ name: 'notes.txt', url: `${base}/x` }, { name: `FrameGrid-Setup-${hub.version}.exe`, size: setup.length, url: `${base}/setup`, digest: hub.digest === true ? `sha256:${sum}` : null }, ...(hub.digest === 'file' ? [{ name: `FrameGrid-Setup-${hub.version}.exe.sha256`, url: `${base}/sum` }] : [])] });
+    }
+    if (req.url === '/assets/sum') return res.end(`${sum}  FrameGrid-Setup-${hub.version}.exe\n`);
+    if (req.url === '/assets/setup') { res.writeHead(302, { location: `http://localhost:${storage.address().port}/file` }); return res.end(); }
+    return json(500, {});
+  });
+  await new Promise((r) => storage.listen(0, r));
+  await new Promise((r) => github.listen(0, '127.0.0.1', r));
+  const makeUpdater = (name, extra = {}) => {
+    const u = new Updater({ dataDir: path.join(tmp, `upd-${name}`), version: '2.4.0', repo: 'me/app', supported: true, apiBase: `http://127.0.0.1:${github.address().port}`, log: noLog, ...extra });
+    u.speedUp = 0.02;
+    return u;
+  };
+
+  await test('version numbers are compared as numbers', () => {
+    assert.ok(compareVersions('2.10.0', '2.9.9') > 0);
+    assert.ok(compareVersions('v2.4.0', '2.4.0') === 0);
+    assert.ok(compareVersions('latest', '0.0.1') < 0);
+  });
+
+  await test('a new version is downloaded, verified and installed as soon as the PC is free', async () => {
+    let free = false;
+    const launched = [];
+    const u = makeUpdater('flow', { canInstall: () => (free ? { ok: true } : { ok: false, why: 'the render queue is finished' }), launch: async (file) => launched.push(file) });
+    const s = await u.check();
+    assert.deepStrictEqual([s.phase, s.version, s.progress, s.problem], ['ready', '2.5.0', 100, null]);
+    assert.strictEqual(await u.maybeInstall(), false);
+    assert.strictEqual(u.status().waitingFor, 'the render queue is finished');
+    assert.deepStrictEqual(launched, []);
+    free = true;
+    assert.strictEqual(await u.maybeInstall(), true);
+    assert.ok(fs.readFileSync(launched[0]).equals(setup));
+    // the new version starts: says what is new once, removes the download
+    const after = makeUpdater('flow', { version: '2.5.0' });
+    assert.deepStrictEqual(after.settle(), { version: '2.5.0', notes: 'Faster\nand better' });
+    assert.strictEqual(after.settle(), null);
+    assert.deepStrictEqual(fs.readdirSync(after.dir), []);
+    assert.strictEqual((await after.check()).phase, 'idle', 'nothing newer');
+  });
+
+  await test('a download that breaks off continues where it stopped', async () => {
+    hub.hits = [];
+    hub.cutAt = 1e6;
+    const s = await makeUpdater('resume').check();
+    hub.cutAt = 0;
+    assert.strictEqual(s.phase, 'ready');
+    assert.strictEqual(hub.hits[0], 0);
+    assert.ok(hub.hits[1] > 0, `second request started at ${hub.hits[1]}`);
+  });
+
+  await test('a damaged download, or one without a checksum, is never installed', async () => {
+    hub.damage = true;
+    let s = await makeUpdater('damaged').check();
+    hub.damage = false;
+    assert.deepStrictEqual([s.phase, s.problem.message], ['idle', 'The downloaded update was damaged.']);
+    hub.digest = false;
+    s = await makeUpdater('nosum').check();
+    assert.match(s.problem.message, /no checksum/);
+    hub.digest = 'file';
+    s = await makeUpdater('sumfile').check();
+    hub.digest = true;
+    assert.strictEqual(s.phase, 'ready');
+  });
+
+  await test('an installer that was changed after the download is not started', async () => {
+    const launched = [];
+    const u = makeUpdater('changed', { launch: async (f) => launched.push(f) });
+    await u.check();
+    fs.appendFileSync(u.file, 'evil');
+    await assert.rejects(u.install(), /changed/);
+    u.stop();
+    assert.deepStrictEqual(launched, []);
+  });
+
+  await test('a version that does not install is tried twice, then left to the user', async () => {
+    let started = 0;
+    for (let i = 0; i < 4; i += 1) { // every start still runs the old version
+      const u = makeUpdater('stuck', { launch: async () => { started += 1; } });
+      assert.strictEqual(u.settle(), null);
+      await u.check();
+      await u.maybeInstall();
+      if (i > 1) assert.strictEqual(u.status().givenUp, true);
+    }
+    assert.strictEqual(started, 2);
+  });
+
+  await test('switched off: nothing is installed by itself, the button still works', async () => {
+    let started = 0;
+    const u = makeUpdater('manual', { automatic: () => false, launch: async () => { started += 1; } });
+    await u.check();
+    assert.strictEqual(await u.maybeInstall(), false);
+    assert.strictEqual(started, 0);
+    await u.install();
+    assert.strictEqual(started, 1);
+  });
+
+  await test('private repository: clear message, works with a token, token stays with GitHub', async () => {
+    hub.token = 'github_pat_secret';
+    let s = await makeUpdater('private').check();
+    assert.strictEqual(s.problem.code, 'no-access');
+    hub.storageAuth = [];
+    s = await makeUpdater('token', { getToken: () => 'github_pat_secret' }).check();
+    hub.token = '';
+    assert.strictEqual(s.phase, 'ready');
+    assert.ok(!JSON.stringify(s).includes('secret'), 'the window never gets the token');
+    assert.deepStrictEqual(hub.storageAuth, [null]);
+    hub.release = 404;
+    s = await makeUpdater('empty').check();
+    hub.release = 200;
+    assert.strictEqual(s.problem.code, 'no-release');
+  });
+
+  await test('a render PC with a waiting update finishes its chunk and takes no new one', async () => {
+    const m = new Manager({ dataDir: path.join(tmp, 'drain'), log: noLog });
+    await m.start({ port: port + 190, token: '', farmName: 'Drain' });
+    const settings = new Settings(path.join(tmp, 'drain-node'));
+    settings.set({ workerName: 'DRAIN' });
+    const registry = new EngineRegistry({ settings, dataDir: path.join(tmp, 'drain-node'), log: noLog });
+    const node = new RenderNode({ settings, registry, dataDir: path.join(tmp, 'drain-node'), version: 't', log: noLog, resolveManager: async () => `http://127.0.0.1:${port + 190}` });
+    const { id } = m.createJob({ engine: 'blender', project: __filename, start: 1, end: 8, chunk: 4, params: { mockDelay: 150 }, output: { dir: path.join(tmp, 'drain-out') } });
+    node.start();
+    await waitFor(async () => node.current, 10000, 'first chunk');
+    node.setDraining(true);
+    await waitFor(async () => !node.current && node.status === 'updating', 15000, 'drained');
+    assert.deepStrictEqual(m.findJob(id).tasks.map((t) => t.status), ['done', 'queued']);
+    node.setDraining(false);
+    await waitFor(async () => m.findJob(id).status === 'done', 15000, 'goes on');
+    await node.stop();
+    m.stop();
+  });
+  github.close();
+  storage.close();
+  storage.closeAllConnections();
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} passed`);

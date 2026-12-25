@@ -78,7 +78,7 @@ function build({ job, task, install, stageDir }) {
     py.push('try:', `    scene.cycles.samples = ${Math.round(Number(p.samples))}`, 'except Exception:', '    pass');
   }
   // Never write a movie per chunk: switch to PNG if the scene was saved with a video format.
-  py.push('try:', '    if r.is_movie_format:', "        r.image_settings.file_format = 'PNG'", 'except Exception:', '    pass');
+  py.push('try:', '    if r.is_movie_format:', "        if hasattr(r.image_settings, 'media_type'):", "            r.image_settings.media_type = 'IMAGE'", "        r.image_settings.file_format = 'PNG'", 'except Exception:', '    pass');
   py.push("print('FrameGrid overrides applied to scene', scene.name)");
   const overrides = path.join(stageDir, 'framegrid_overrides.py');
   args.push('--python', overrides);

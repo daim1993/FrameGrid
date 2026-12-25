@@ -73,22 +73,39 @@ function dirname(p) {
   return i > 0 ? s.slice(0, i) : s;
 }
 
-function animateNumber(el, to, { decimals = 0 } = {}) {
-  const from = Number(el.dataset.v || 0);
-  el.dataset.v = to;
-  if (state.reduceMotion || from === to) {
-    el.textContent = decimals ? Number(to).toFixed(decimals) : fmtNum(to);
+/** Count to a new value. A newer value takes over from wherever the count is at that moment. */
+function animateNumber(el, to, { suffix = '' } = {}) {
+  const show = (v) => {
+    const text = fmtNum(Math.round(v)) + suffix;
+    if (el.textContent !== text) el.textContent = text;
+  };
+  if (el.count && el.count.to === to) return;
+  const from = el.count ? el.count.now : to;
+  if (el.count) FG.Ticker.remove(el.count.step);
+  const run = { to, now: from, step: null };
+  el.count = run;
+  if (state.reduceMotion || from === to || document.hidden) {
+    run.now = to;
+    show(to);
     return;
   }
   const t0 = performance.now();
-  const step = (t) => {
-    const p = Math.min(1, (t - t0) / 700);
-    const e = 1 - (1 - p) ** 3;
-    const v = from + (to - from) * e;
-    el.textContent = decimals ? v.toFixed(decimals) : fmtNum(Math.round(v));
-    if (p < 1) requestAnimationFrame(step);
+  run.step = (t) => {
+    const p = Math.min(1, Math.max(0, (t - t0) / 700));
+    run.now = from + (to - from) * FG.easeOut(p);
+    show(run.now);
+    return p < 1 ? 'fast' : false;
   };
-  requestAnimationFrame(step);
+  FG.Ticker.add(run.step);
+}
+
+/** Replace the content only when it is different: hover, focus and running transitions survive. */
+function setHtml(el, html) {
+  if (el.lastHtml === html) return false;
+  el.lastHtml = html;
+  el.innerHTML = html;
+  hydrateIcons(el);
+  return true;
 }
 
 // ============================================================
@@ -117,7 +134,12 @@ function modal({ title, body, actions = [], wide = false }) {
     if (typeof body === 'string') bodyEl.innerHTML = body;
     else if (body) bodyEl.appendChild(body);
     const close = (value) => {
-      back.remove();
+      if (state.reduceMotion) back.remove();
+      else {
+        back.style.pointerEvents = 'none';
+        back.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, fill: 'forwards' });
+        setTimeout(() => back.remove(), 170);
+      }
       document.removeEventListener('keydown', onKey, true);
       resolve(value);
     };
@@ -160,7 +182,8 @@ const state = {
   expanded: new Set(),
   jobEls: new Map(),
   unitEls: new Map(),
-  spark: [],
+  spark: null,
+  knownManagers: new Set(),
   lastJobStatus: new Map(),
   firstFarmRender: true,
   newJobIds: new Set(),
@@ -171,8 +194,8 @@ const state = {
 
 function nodeColor(name) {
   if (!name) return '#4fd1a5';
-  const names = (state.farm ? state.farm.workers.map((w) => w.name) : []).sort((a, b) => a.localeCompare(b));
-  let i = names.indexOf(name);
+  const w = state.farm && state.farm.workers.find((x) => x.name === name);
+  let i = w && Number.isInteger(w.color) ? w.color : -1; // given out by the manager, the same on every PC
   if (i < 0) {
     i = 0;
     for (const ch of name) i = (i * 31 + ch.charCodeAt(0)) >>> 0;
@@ -228,6 +251,15 @@ function setView(view) {
   document.body.classList.remove('view-queue', 'view-nodes', 'view-settings');
   document.body.classList.add(`view-${view}`);
   $$('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  const active = $('.rail-btn.active');
+  $('#railMark').style.transform = `translateY(${active.offsetTop}px)`;
+  $('#railMark').style.height = `${active.offsetHeight}px`;
+  if (!state.reduceMotion) {
+    const shown = $(`#view-${view}`);
+    shown.classList.add('arrive');
+    clearTimeout(shown.arrive);
+    shown.arrive = setTimeout(() => shown.classList.remove('arrive'), 900);
+  }
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
   if (view === 'settings') renderSettings();
   if (view === 'nodes') renderNodesView();
@@ -256,13 +288,15 @@ function wireChrome() {
 
   // drag & drop anywhere
   let depth = 0;
+  let hotTimer = null;
   const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
   window.addEventListener('dragenter', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
     depth += 1;
     document.body.classList.add('dragging');
-    setTimeout(() => document.body.classList.add('drag-hot'), 500);
+    clearTimeout(hotTimer);
+    hotTimer = setTimeout(() => document.body.classList.add('drag-hot'), 500);
   });
   window.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   window.addEventListener('dragleave', (e) => {
@@ -270,6 +304,7 @@ function wireChrome() {
     depth -= 1;
     if (depth <= 0) {
       depth = 0;
+      clearTimeout(hotTimer);
       document.body.classList.remove('dragging', 'drag-hot');
     }
   });
@@ -277,6 +312,7 @@ function wireChrome() {
     if (!hasFiles(e)) return;
     e.preventDefault();
     depth = 0;
+    clearTimeout(hotTimer);
     const file = e.dataTransfer.files[0];
     const p = file ? window.fg.pathForFile(file) : '';
     document.body.classList.add('dropped');
@@ -304,7 +340,8 @@ function applyStatus(status) {
   state.status = status;
   const s = status.settings || {};
   state.reduceMotion = !!s.reduceMotion || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  FG.Animator.reduce = state.reduceMotion;
+  FG.Ticker.reduce = state.reduceMotion;
+  FG.Ticker.eco = !!(status.node && status.node.status === 'rendering');
   document.body.classList.toggle('reduce-motion', !!s.reduceMotion);
   document.body.classList.toggle('maximized', !!status.maximized);
 
@@ -318,6 +355,7 @@ function applyStatus(status) {
   else if (status.isManager) { pill = 'This PC runs the farm'; ledClass = 'ok'; }
   else if (!status.managerUrl) { pill = 'No manager found'; ledClass = 'bad'; }
   else if (node && node.status === 'offline') { pill = 'Manager not responding'; ledClass = 'bad'; }
+  else if (node && node.status === 'name-taken') { pill = 'Another PC has this name'; ledClass = 'bad'; }
   else if (node && node.status === 'denied') { pill = 'Wrong farm password'; ledClass = 'bad'; }
   else { pill = managerName ? `Joined ${managerName}` : 'Joined the farm'; ledClass = 'ok'; }
   if (node && node.status === 'rendering') ledClass = 'busy';
@@ -333,9 +371,74 @@ function applyStatus(status) {
   renderSearchActions(status);
 
   renderThisPc();
+  renderUpdate(status);
   if (!prev || prev.managerUrl !== status.managerUrl) refreshState();
-  if (state.view === 'settings' && !$('#settingsForm').dataset.dirty) renderSettings();
+  if (state.view === 'settings' && !$('#settingsForm').dataset.dirty && !$('#settingsForm').contains(document.activeElement) &&
+      settingsKey(status) !== $('#settingsForm').dataset.key) renderSettings();
+  for (const m of status.isManager ? status.otherManagers || [] : []) {
+    if (state.knownManagers.has(m.url)) continue;
+    state.knownManagers.add(m.url);
+    toast('warn', 'There are two managers', `${m.name || m.url} also runs a “${s.farmName}” farm with its own queue. To make one farm, set one of the two PCs to “Only render” in Settings.`, 12000);
+  }
   if (status.error && (!prev || prev.error !== status.error)) toast('error', 'Farm problem', status.error, 9000);
+}
+
+// ---------------- updates ----------------
+function updateText(status) {
+  const u = status.update;
+  const v = `FrameGrid ${esc(status.version)}`;
+  if (!u || !u.supported) return `${v}. Updates work in the installed app.`;
+  if (u.phase === 'checking') return `${v}. Looking for a new version…`;
+  if (u.phase === 'downloading') return `Downloading version ${esc(u.version)}… ${u.progress}%`;
+  if (u.phase === 'installing') return `Installing version ${esc(u.version)}. FrameGrid closes and opens again.`;
+  if (u.phase === 'ready') {
+    if (u.givenUp) return `Version ${esc(u.version)} could not be installed by itself. Click the button to try again.`;
+    if (status.settings.autoUpdate === false) return `Version ${esc(u.version)} is ready to install.`;
+    return `Version ${esc(u.version)} is ready. ${u.waitingFor ? `It is installed when ${esc(u.waitingFor)}.` : 'It is installed in a moment.'}`;
+  }
+  if (u.problem) return `${v}. ${esc(u.problem.message)}`;
+  if (u.checkedAt) return `${v} is the newest version. Checked at ${new Date(u.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`;
+  return `${v}.`;
+}
+
+function renderUpdate(status) {
+  const u = status.update || {};
+  const pill = $('#updatePill');
+  const show = u.phase === 'ready' || u.phase === 'downloading' || u.phase === 'installing';
+  if (show) {
+    $('span', pill).textContent = u.phase === 'ready' ? `Update to ${u.version}` : u.phase === 'downloading' ? `Downloading ${u.version} · ${u.progress}%` : 'Updating';
+    pill.dataset.phase = u.phase;
+    pill.style.setProperty('--p', u.phase === 'downloading' ? `${u.progress}%` : '100%');
+    pill.title = u.phase === 'ready' ? 'Install now and restart FrameGrid' : '';
+  }
+  pill.hidden = !show;
+  const box = $('#updateBox');
+  if (!box) return;
+  setHtml(box, `<p class="update-text${u.problem && u.problem.code !== 'no-release' ? ' bad' : ''}">${updateText(status)}</p>
+    ${u.phase === 'downloading' ? `<div class="update-bar"><span style="width:${u.progress}%"></span></div>` : ''}
+    ${u.phase === 'ready' && u.notes ? `<div class="update-notes">${esc(u.notes)}</div>` : ''}
+    <div class="input-row">${u.phase === 'ready'
+    ? '<button type="button" class="btn primary small" data-update="install"><i data-icon="retry"></i>Install and restart</button>'
+    : `<button type="button" class="btn small" data-update="check" ${!u.supported || ['checking', 'downloading', 'installing'].includes(u.phase) ? 'disabled' : ''}><i data-icon="retry"></i>Check now</button>`}</div>`);
+}
+
+async function installUpdate() {
+  const st = state.status;
+  if (!st.update || st.update.phase !== 'ready') {
+    setView('settings');
+    return;
+  }
+  const rendering = st.node && st.node.status === 'rendering';
+  const queue = st.isManager && state.farm && state.farm.stats.activeJobs > 0;
+  if (rendering || queue) {
+    const ok = await modal({
+      title: `Update to ${st.update.version} now?`,
+      body: `<p>${rendering ? 'This PC is rendering. The chunk it works on is rendered again after the update. ' : ''}${queue ? 'This PC runs the farm. The queue is kept and goes on after the restart.' : ''}</p>`,
+      actions: [{ label: 'Later', value: false, kind: 'ghost' }, { label: 'Update now', value: true, kind: 'primary' }],
+    });
+    if (!ok) return;
+  }
+  try { await api('update:install'); } catch (err) { toast('error', 'The update was not installed', err.message, 9000); }
 }
 
 function renderSearchActions(status) {
@@ -376,16 +479,16 @@ function renderThisPc() {
   const engines = Object.entries((node && node.engines) || {}).map(([id, i]) => `<span class="eng-chip eng-${id}"><b>${ENGINE_SHORT[id]}</b>${esc(i.version)}</span>`).join('') || '<span>No render software found</span>';
   const statusText = {
     idle: 'Ready for work', rendering: 'Rendering', paused: 'Paused', disabled: 'Not accepting jobs', 'no-engines': 'No render software', 'manager-only': 'Runs the farm only',
-    searching: 'Looking for the manager', offline: 'Manager not responding', denied: 'Wrong farm password', starting: 'Starting',
+    searching: 'Looking for the manager', offline: 'Manager not responding', denied: 'Wrong farm password', starting: 'Starting', 'name-taken': 'Another PC has this name', updating: 'Updating FrameGrid',
   }[node ? node.status : 'starting'] || (node ? node.status : '');
   const paused = node && node.paused;
-  el.innerHTML = `
+  if (!setHtml(el, `
     <div class="row"><span>This PC <b>${esc(myNodeName())}</b></span><span>${esc(s.ip || '')}</span></div>
     <div class="row" style="margin-top:6px"><span>${s.nodeRunning ? esc(statusText) : 'Not rendering (manager only)'}</span>
       ${s.nodeRunning ? `<button class="btn ghost small" id="pauseLocal"><i data-icon="${paused ? 'resume' : 'pause'}"></i>${paused ? 'Resume' : 'Pause'}</button>` : ''}
     </div>
-    <div class="unit-engines" style="margin-top:8px">${engines}</div>`;
-  hydrateIcons(el);
+    ${node && node.status === 'name-taken' ? `<div class="job-note err">${esc(node.message)}</div>` : ''}
+    <div class="unit-engines" style="margin-top:8px">${engines}</div>`)) return;
   const btn = $('#pauseLocal', el);
   if (btn) btn.addEventListener('click', () => api('node:pause', !paused).catch((err) => toast('error', 'Could not pause', err.message)));
 }
@@ -435,9 +538,8 @@ function renderFarm(first) {
   $('#farmSub').textContent = `${who} ${pcs(stats.online || 0)} online, ${stats.rendering || 0} rendering.`;
   animateNumber($('#speedVal'), Math.round(stats.farmFpm || 0));
   animateNumber($('#todayVal'), stats.framesToday || 0);
-  state.spark.push(stats.farmFpm || 0);
-  if (state.spark.length > 60) state.spark.shift();
-  FG.drawSpark($('#spark'), state.spark);
+  if (!state.spark) state.spark = new FG.Spark($('#spark'));
+  state.spark.push(stats.farmFpm || 0, stats.rendering > 0);
 
   if (document.body.classList.contains('drawer-open') && sub.info && sub.form.engine) updateSummary();
   detectTransitions(farm.jobs, first);
@@ -477,6 +579,23 @@ function formatLabel(job) {
   return f ? f.label : (job.format || '').toUpperCase();
 }
 
+/** Where on the screen a PC is, as the start of the flight of a frame it rendered. */
+function nodeSpot(name) {
+  if (state.view !== 'queue' || document.body.classList.contains('drawer-open')) return null;
+  const rec = state.unitEls.get(name);
+  if (!rec || !rec.el.isConnected) return null;
+  const r = rec.el.getBoundingClientRect();
+  const list = $('#rackList').getBoundingClientRect();
+  if (!r.width || r.bottom < list.top || r.top > list.bottom) return null;
+  const now = performance.now();
+  if (now - (rec.pulsedAt || 0) > 420) {
+    rec.pulsedAt = now;
+    const c = nodeColor(name);
+    rec.el.animate([{ boxShadow: `inset 5px 0 18px -6px ${c}`, borderColor: c }, { boxShadow: 'inset 0 0 0 0 transparent' }], { duration: 700, easing: 'ease-out' });
+  }
+  return { x: r.left + 6, y: r.top + r.height / 2, s: 9 };
+}
+
 function createJobEl(job) {
   const el = h(`<article class="job eng-${job.engine}" data-id="${esc(job.id)}">
     <div class="job-tab"></div>
@@ -487,7 +606,7 @@ function createJobEl(job) {
         <span class="status-tag"></span>
         <div class="job-actions"></div>
       </div>
-      <div class="grid-wrap"><canvas class="frame-grid"></canvas></div>
+      <div class="grid-wrap"><canvas class="frame-grid" role="img"></canvas></div>
       <div class="job-foot">
         <div class="pct">0%</div>
         <div class="kv k-frames"><span>Frames</span><b></b></div>
@@ -503,7 +622,7 @@ function createJobEl(job) {
   </article>`);
   const rec = {
     el,
-    grid: new FG.FrameGridView($('canvas', el), { colorFor: nodeColor, maxHeight: 76 }),
+    grid: new FG.FrameGridView($('canvas', el), { colorFor: nodeColor, sourceFor: nodeSpot, maxHeight: 76 }),
     preview: { at: 0, frame: null, url: null },
     actionsKey: '',
   };
@@ -525,6 +644,7 @@ function jobActions(job) {
   if (job.status === 'paused') a.push(['resume', 'resume', 'Resume']);
   if (job.failed > 0 || job.status === 'cancelled' || job.status === 'failed') a.push(['retry', 'retry', 'Retry failed frames']);
   if (active || job.status === 'paused') a.push(['cancel', 'stop', 'Cancel render']);
+  if (job.status === 'encoding') a.push(['cancel', 'stop', 'Do not make the MP4']);
   if (job.status === 'done' && job.kind !== 'movie' && state.status && state.status.isManager && state.status.ffmpeg && !(job.encode && job.encode.status === 'done')) a.push(['encode', 'film', 'Make an MP4 from the frames']);
   if (job.transfer !== 'sync' || !job.home || job.home.name === myNodeName()) a.push(['folder', 'folder', 'Open output folder']);
   a.push(['details', 'chevron', 'Chunks and logs']);
@@ -541,7 +661,7 @@ async function onJobAction(job, action) {
       return;
     }
     if (action === 'folder') return void (await api('shell:open', job.output.dir));
-    if (action === 'cancel') {
+    if (action === 'cancel' && job.status !== 'encoding') {
       if (!(await confirmBox('Cancel this render?', `${job.name}: chunks that are rendering now stop, and frames that are already saved stay on disk.`, 'Cancel render', true))) return;
     }
     if (action === 'delete') {
@@ -555,7 +675,7 @@ async function onJobAction(job, action) {
     } else {
       await api('farm:job', job.id, action);
     }
-    const words = { pause: 'Paused', resume: 'Resumed', cancel: 'Render cancelled', retry: 'Failed frames re-queued', delete: 'Removed from the list' };
+    const words = { pause: 'Paused', resume: 'Resumed', cancel: job.status === 'encoding' ? 'MP4 cancelled' : 'Render cancelled', retry: 'Failed frames re-queued', delete: 'Removed from the list' };
     if (words[action]) toast('info', words[action], job.name, 3000);
     refreshState();
   } catch (err) {
@@ -568,11 +688,19 @@ function updateJobEl(rec, job) {
   $('h3', el).textContent = job.name;
   $('h3', el).title = job.project;
   const range = job.start == null ? 'Project frame range' : `Frames ${job.start}–${job.end}`;
-  $('.job-sub', el).innerHTML = `<span class="eng-name">${ENGINE_LABEL[job.engine]}</span><span>${esc(jobDetailLabel(job))}</span><span>${range}</span><span>${esc(formatLabel(job))}</span>${job.transfer === 'sync' && job.home ? `<span title="Project files are sent from ${esc(job.home.name)} and frames go back there">files from ${esc(job.home.name)}</span>` : job.submittedBy ? `<span>from ${esc(job.submittedBy)}</span>` : ''}`;
+  setHtml($('.job-sub', el), `<span class="eng-name">${ENGINE_LABEL[job.engine]}</span><span>${esc(jobDetailLabel(job))}</span><span>${range}</span><span>${esc(formatLabel(job))}</span>${job.transfer === 'sync' && job.home ? `<span title="Project files are sent from ${esc(job.home.name)} and frames go back there">files from ${esc(job.home.name)}</span>` : job.submittedBy ? `<span>from ${esc(job.submittedBy)}</span>` : ''}`);
   const tag = $('.status-tag', el);
   const statusText = { queued: 'Waiting', rendering: 'Rendering', paused: 'Paused', done: 'Done', failed: 'Failed', cancelled: 'Cancelled', encoding: 'Making MP4' }[job.status] || job.status;
   tag.textContent = statusText;
   tag.dataset.s = job.status;
+  if (rec.status && rec.status !== job.status && !state.reduceMotion) {
+    tag.animate([{ transform: 'scale(.82)', filter: 'brightness(2)' }, { transform: 'scale(1.08)', offset: 0.45 }, { transform: 'none', filter: 'none' }], { duration: 520, easing: 'ease-out' });
+    if (job.status === 'done' && rec.status !== 'encoding') {
+      el.classList.add('celebrate');
+      setTimeout(() => el.classList.remove('celebrate'), 3200);
+    }
+  }
+  rec.status = job.status;
 
   const acts = jobActions(job);
   const key = acts.map((a) => a[0]).join(',') + (state.expanded.has(job.id) ? '+x' : '');
@@ -592,7 +720,8 @@ function updateJobEl(rec, job) {
 
   const total = job.total || 0;
   const pct = total ? Math.floor((job.done / total) * 100) : (job.status === 'done' ? 100 : 0);
-  $('.pct', el).textContent = `${pct}%`;
+  animateNumber($('.pct', el), pct, { suffix: '%' });
+  $('canvas.frame-grid', el).setAttribute('aria-label', `${pct}% rendered, ${fmtNum(job.done)} of ${fmtNum(total || job.done)} frames`);
   $('.k-frames b', el).textContent = total ? `${fmtNum(job.done)} of ${fmtNum(total)}${job.failed ? `, ${job.failed} failed` : ''}` : `${fmtNum(job.done)} rendered`;
   $('.k-speed b', el).textContent = job.status === 'rendering' && job.fpm ? `${job.fpm} per min` : '—';
   const timeKv = $('.k-time', el);
@@ -608,7 +737,7 @@ function updateJobEl(rec, job) {
   out.title = `Open ${job.output.dir}`;
 
   const workersUsed = [...new Set(job.tasks.filter((t) => t.w && (t.st === 'done' || t.st === 'running')).map((t) => t.w))];
-  $('.legend', el).innerHTML = workersUsed.map((w) => `<span><i style="background:${nodeColor(w)}"></i>${esc(w)}</span>`).join('');
+  setHtml($('.legend', el), workersUsed.map((w) => `<span><i style="background:${nodeColor(w)}"></i>${esc(w)}</span>`).join(''));
 
   // notes
   const notes = [];
@@ -718,13 +847,23 @@ async function updatePreview(rec, job) {
 }
 
 function renderJobs(jobs) {
+  const order = jobs.map((j) => j.id).join() + [...state.expanded].join();
+  const same = order === state.jobOrder;
+  state.jobOrder = order;
+  if (same || state.firstFarmRender) placeJobs(jobs);
+  else FG.Flip.run([...state.jobEls.values()].map((r) => r.el), () => placeJobs(jobs));
+}
+
+function placeJobs(jobs) {
   const box = $('#jobs');
   const ids = new Set(jobs.map((j) => j.id));
   for (const [id, rec] of state.jobEls) {
     if (!ids.has(id)) {
       rec.grid.dispose();
-      rec.el.remove();
+      FG.Flip.leave(rec.el);
       state.jobEls.delete(id);
+      state.expanded.delete(id);
+      state.lastJobStatus.delete(id);
     }
   }
   jobs.forEach((job, index) => {
@@ -732,7 +871,10 @@ function renderJobs(jobs) {
     if (!rec) {
       rec = createJobEl(job);
       state.jobEls.set(job.id, rec);
-      if (!state.firstFarmRender) rec.el.classList.add('enter');
+      if (!state.firstFarmRender) {
+        rec.el.classList.add('enter');
+        setTimeout(() => rec.el.classList.remove('enter'), 1100);
+      }
     }
     if (box.children[index] !== rec.el) box.insertBefore(rec.el, box.children[index] || null);
     updateJobEl(rec, job);
@@ -745,6 +887,10 @@ function renderJobs(jobs) {
     }
   }
   $('#dropHero').hidden = jobs.length > 0;
+  if (!jobs.length) {
+    if (!state.hero) state.hero = new FG.HeroRender($('#heroCanvas'));
+    state.hero.start();
+  }
   $('#jobsToolbar').hidden = jobs.length === 0;
   const active = jobs.filter((j) => ['queued', 'rendering', 'paused', 'encoding'].includes(j.status)).length;
   $('#jobsCount').textContent = `${jobs.length} ${jobs.length === 1 ? 'render' : 'renders'}, ${active} active`;
@@ -756,7 +902,7 @@ function renderJobs(jobs) {
 // rack (right column) and nodes view
 // ============================================================
 const NODE_STATUS = {
-  idle: 'Ready', rendering: 'Rendering', paused: 'Paused', disabled: 'Not accepting jobs', 'no-engines': 'No render software', offline: 'Offline', starting: 'Starting', 'manager-only': 'Runs the farm only',
+  idle: 'Ready', rendering: 'Rendering', paused: 'Paused', disabled: 'Not accepting jobs', 'no-engines': 'No render software', offline: 'Offline', starting: 'Starting', 'name-taken': 'Name already used', updating: 'Updating', 'manager-only': 'Runs the farm only',
 };
 
 function engineChips(engines) {
@@ -783,7 +929,7 @@ function renderRack(workers) {
     const el = rec.el;
     el.style.setProperty('--node', nodeColor(w.name));
     el.className = `unit ${w.online ? '' : 'offline'} ${w.status === 'rendering' ? 'rendering' : ''}`;
-    $('.unit-name', el).innerHTML = `${esc(w.name)}${w.name === myNodeName() ? '<em>this PC</em>' : ''}`;
+    setHtml($('.unit-name', el), `${esc(w.name)}${w.name === myNodeName() ? '<em>this PC</em>' : ''}`);
     const stEl = $('.unit-state', el);
     stEl.textContent = w.enabled ? (NODE_STATUS[w.status] || w.status) : 'Switched off';
     stEl.className = `unit-state ${w.status}`;
@@ -807,7 +953,7 @@ function renderRack(workers) {
           ? `getting files ${Math.floor((cur.sync.done / cur.sync.total) * 100)}%`
           : cur.start != null ? `${cur.start + cur.framesDone}/${cur.end}` : `${cur.framesDone} frames`;
       }
-      if (rec.grid) rec.grid.set({ start: cur.start, end: cur.end, status: 'rendering', tasks: [{ s: cur.start, e: cur.end, st: 'running', fd: cur.framesDone, w: w.name, seq: 1 }] }, { animate: false });
+      if (rec.grid) rec.grid.set({ start: cur.start, end: cur.end, status: 'rendering', tasks: [{ id: `${cur.jobId}-${cur.start}`, s: cur.start, e: cur.end, st: 'running', fd: cur.framesDone, w: w.name, seq: 1 }] });
     }
     if (w.sys) {
       const cpu = $('.bar.cpu i', body);
@@ -827,12 +973,12 @@ function renderNodesView() {
   const box = $('#nodesList');
   $('#nodesSub').textContent = `${workers.filter((w) => w.online).length} of ${workers.length} PCs online. Each color is used in the frame grid to show which PC rendered a frame.`;
   if (!workers.length) {
-    box.innerHTML = '<div class="empty-line">No PCs have joined yet.</div>';
+    setHtml(box, '<div class="empty-line">No PCs have joined yet.</div>');
     return;
   }
   const focused = document.activeElement && box.contains(document.activeElement);
-  if (focused) return;
-  box.innerHTML = workers.map((w) => {
+  if (focused || box.querySelector(':active')) return;
+  const changed = setHtml(box, workers.map((w) => {
     const sys = w.sys || {};
     const cur = w.current;
     return `<div class="node-card ${w.online ? '' : 'offline'}" style="--node:${nodeColor(w.name)}">
@@ -851,8 +997,8 @@ function renderNodesView() {
         ${!w.online ? `<button class="btn ghost small" data-forget="${esc(w.name)}"><i data-icon="trash"></i>Remove</button>` : ''}
       </div>
     </div>`;
-  }).join('');
-  hydrateIcons(box);
+  }).join(''));
+  if (!changed) return;
   $$('[data-node]', box).forEach((cb) => cb.addEventListener('change', async () => {
     try {
       await api('farm:node', cb.dataset.node, cb.checked ? 'enable' : 'disable');
@@ -1016,7 +1162,7 @@ function engineSection() {
     }
     return `<div class="form-grid">
       ${field('Composition', datalist('comp', f.comp, comps.map((c) => c.name), 'Render queue item 1'), { hint, wide: true })}
-      ${field('Output format', select('format', f.format, formats), { hint: 'PNG, JPEG and EXR use templates FrameGrid adds to After Effects on each PC the first time.' })}
+      ${field('Output format', select('format', f.format, formats), { hint: f.format === 'custom' ? 'Every PC needs a template with this name in its After Effects.' : 'No templates to prepare: each PC uses what its After Effects has and converts the rest.' })}
       ${f.format === 'custom' ? field('Output module template', input('omTemplate', f.omTemplate, 'placeholder="Exact template name"')) : `<div></div>`}
     </div>`;
   }
@@ -1082,15 +1228,20 @@ function farmSection() {
     <div class="split-preview" id="splitPreview"></div>`;
 }
 
-function outputSection() {
+function firstFileName() {
   const f = sub.form;
   const fmt = currentFormat();
   const ext = fmt.ext || '…';
-  const first = toInt(f.start) ?? 1;
-  const example = fmt.kind === 'movie' ? `${(f.prefix || 'render').replace(/[_.\-\s]+$/, '')}.${ext}` : `${f.prefix}${String(Math.max(0, first)).padStart(5, '0')}.${ext}`;
+  if (fmt.kind === 'movie') return `${(f.prefix || 'render').replace(/[_.\-\s]+$/, '')}.${ext}`;
+  return `${f.prefix}${String(Math.max(0, toInt(f.start) ?? 1)).padStart(5, '0')}.${ext}`;
+}
+
+function outputSection() {
+  const f = sub.form;
+  const example = firstFileName();
   return `<div class="form-grid">
     ${field('Output folder', `<div class="input-row"><input type="text" class="path-input" data-k="outDir" value="${esc(f.outDir)}"><button type="button" class="btn small" id="browseOut"><i data-icon="folder"></i>Browse</button></div>`, { wide: true })}
-    ${field('File names start with', input('prefix', f.prefix), { hint: `First file: ${esc(example)}` })}
+    ${field('File names start with', input('prefix', f.prefix), { hint: `First file: <span id="firstFile">${esc(example)}</span>` })}
     ${field('Frames', `<div class="input-row">${num('start', f.start, `placeholder="${f.engine === 'blender' ? 'First' : 'From project'}"`)}<span style="color:var(--muted)">to</span>${num('end', f.end, `placeholder="${f.engine === 'blender' ? 'Last' : 'From project'}"`)}</div>`, { hint: f.start === '' && f.end === '' ? 'Empty uses the project\'s own range and renders on one PC.' : '' })}
   </div>`;
 }
@@ -1119,6 +1270,9 @@ function filesSection() {
   const others = files ? files.count - 1 : 0;
   const what = files ? `${esc(basename(sub.file))}${others > 0 ? ` and ${fmtNum(others)} file${others === 1 ? '' : 's'} it uses` : ''} (${fmtBytes(files.bytes)})` : esc(basename(sub.file));
   let html = `${seg}<div class="share-note ok"><i data-icon="share"></i><div><b>${what}</b> go to the render PCs over the network. No shared folder needed. Each PC keeps a copy, so files that did not change are never sent twice. The frames come back to the output folder on this PC, so keep FrameGrid running here until the render is done.</div></div>`;
+  if (files && files.problem) {
+    html += `<div class="share-note warn"><i data-icon="alert"></i><div>FrameGrid could not read which files this project uses (${esc(files.problem)}), so it only sends the project file itself. If it uses footage or textures, choose “They are in a shared folder” instead.</div></div>`;
+  }
   if (files && files.partial) {
     html += `<div class="share-note warn"><i data-icon="alert"></i><div>Blender is not installed on this PC, so FrameGrid can't see which textures the .blend uses and only sends the .blend itself. Pack the textures into it first (File → External Data → Pack Resources).</div></div>`;
   }
@@ -1283,6 +1437,8 @@ function updateSummary() {
   if (f.engine === 'unreal' && (!f.map || !f.sequence)) { valid = false; hint = 'Choose a map and a level sequence.'; }
   if (f.engine === 'aftereffects' && f.format === 'custom' && !String(f.omTemplate || '').trim()) { valid = false; hint = 'Type the name of your output module template.'; }
   if (!f.outDir) { valid = false; hint = 'Choose an output folder.'; }
+  if (/[<>:"/\\|?*]/.test(f.prefix) || String(f.prefix).startsWith('.')) { valid = false; hint = 'File names cannot start with a dot or contain < > : " / \\ | ? *'; }
+  if ($('#firstFile')) $('#firstFile').textContent = firstFileName();
 
   if (box) {
     if (start != null && end != null && start <= end && fmt.kind !== 'movie') {
@@ -1372,6 +1528,17 @@ async function submit() {
 // ============================================================
 // settings
 // ============================================================
+/** What the settings page shows. While this stays the same the page is left alone. */
+function settingsKey(st) {
+  const u = st.update || {};
+  return JSON.stringify([st.settings, st.installs, st.isManager, st.ffmpeg, st.ips, st.hostname, needsToken(u), u.hasToken]);
+}
+
+/** Only a private repository needs an access token. */
+function needsToken(u) {
+  return !!u.hasToken || !!(u.problem && u.problem.code === 'no-access');
+}
+
 function renderSettings() {
   const st = state.status;
   if (!st || !st.settings) return;
@@ -1387,7 +1554,7 @@ function renderSettings() {
         <label>${ENGINE_LABEL[id]}</label>
         ${list.length ? `<span class="found">Found ${esc(list[0].version)}: ${esc(list[0].path)}${list.length > 1 ? ` (and ${list.length - 1} more)` : ''}</span>` : '<span class="missing">Not found on this PC</span>'}
         <div class="input-row"><input type="text" class="path-input" data-engine="${id}" value="${esc(custom)}" placeholder="Use a different version: path to ${{ aftereffects: 'aerender.exe', blender: 'blender.exe', max: '3dsmaxcmd.exe', unreal: 'UnrealEditor-Cmd.exe' }[id]}"><button type="button" class="btn small" data-browse-engine="${id}">Browse</button></div>
-        ${id === 'aftereffects' && list.length ? '<div><button type="button" class="btn ghost small" id="aeTemplates"><i data-icon="retry"></i>Set up PNG/JPEG/EXR templates now</button></div>' : ''}
+        ${id === 'aftereffects' && list.length ? '<div><button type="button" class="btn ghost small" id="aeTemplates"><i data-icon="retry"></i>Set up output templates now</button></div>' : ''}
       </div>
     </div>`;
   }).join('');
@@ -1397,7 +1564,14 @@ function renderSettings() {
       <input type="text" class="path-input" data-map-to value="${esc(m.to)}" placeholder="P:\\">
       <button type="button" class="icon-btn danger" data-map-del="${i}" aria-label="Remove"><i data-icon="x"></i></button>
     </div>`).join('');
+  const u = st.update || {};
   form.innerHTML = `
+    <section class="set-group">
+      <h2>Updates</h2>
+      <div id="updateBox"></div>
+      <div class="toggles" style="margin-top:12px">${settingToggle('autoUpdate', s.autoUpdate !== false, 'Update by itself when this PC is not rendering')}</div>
+      ${needsToken(u) ? `<div class="set-grid" style="margin-top:12px">${field('GitHub access token', `<div class="input-row"><input type="password" id="updateToken" autocomplete="off" placeholder="${u.hasToken ? 'Saved on this PC' : 'github_pat_…'}"><button type="button" class="btn small" id="saveToken">Save token</button>${u.hasToken ? '<button type="button" class="btn ghost small" id="removeToken">Remove</button>' : ''}</div>`, { wide: true, hint: `Needed because ${esc(u.repo)} is private. Make a fine-grained token on GitHub for only this repository, with read-only access to Contents. It is stored encrypted on this PC.` })}</div>` : ''}
+    </section>
     <section class="set-group">
       <h2>This PC</h2>
       <p>Automatic is right for almost every farm: the first PC that opens FrameGrid runs the farm, every other PC joins it.</p>
@@ -1428,6 +1602,7 @@ function renderSettings() {
       <h2>Render software</h2>
       <p>FrameGrid finds installed versions by itself. Set a path only to use a different version.</p>
       ${engines}
+      <div class="set-grid" style="margin-top:14px">${field('Stop a render that hangs after', `<div class="input-row"><input type="number" name="stallMinutes" min="0" max="10080" value="${esc(s.stallMinutes)}" style="max-width:110px"><span style="color:var(--muted)">minutes without output or a new frame</span></div>`, { hint: 'The chunk is then tried again. Use 0 to never stop it. Set it higher if a single frame can take longer than this.' })}</div>
       <div style="margin-top:12px"><button type="button" class="btn small" id="rescanBtn"><i data-icon="retry"></i>Scan again</button></div>
     </section>
     <section class="set-group">
@@ -1460,13 +1635,21 @@ function renderSettings() {
       <div style="margin-top:10px"><button type="button" class="btn small" id="openLogs"><i data-icon="folder"></i>Open the log folder</button></div>
     </section>`;
   hydrateIcons(form);
+  renderUpdate(st);
   form.dataset.role = s.role;
+  form.dataset.key = settingsKey(st);
   delete form.dataset.dirty;
   if (!form.dataset.wired) {
     form.dataset.wired = '1';
-    const mark = (e) => { if (e.target.closest('input, select, [data-seg] button, #addMap, [data-map-del], [data-browse-engine]')) form.dataset.dirty = '1'; };
+    const mark = (e) => { if (e.target.id !== 'updateToken' && e.target.closest('input, select, textarea, [data-seg] button, #addMap, [data-map-del], [data-browse-engine]')) form.dataset.dirty = '1'; };
     form.addEventListener('input', mark);
     form.addEventListener('click', mark);
+    form.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-update]');
+      if (!b) return;
+      if (b.dataset.update === 'install') installUpdate();
+      else api('update:check').catch((err) => toast('error', 'Could not check for updates', err.message));
+    });
   }
   $$('[data-seg="role"] button', form).forEach((b) => b.addEventListener('click', () => {
     form.dataset.role = b.dataset.v;
@@ -1480,13 +1663,27 @@ function renderSettings() {
     await api('engines:rescan').catch(() => {});
     toast('info', 'Scanned for render software', '', 2500);
   });
+  const saveToken = async (token) => {
+    try {
+      const r = await api('update:token', token);
+      if (token) toast(r.problem ? 'warn' : 'success', r.problem ? 'Saved, but it does not work yet' : 'Access token saved', r.problem ? r.problem.message : '', 7000);
+    } catch (err) { toast('error', 'The token was not saved', err.message); }
+  };
+  if ($('#saveToken', form)) $('#saveToken', form).addEventListener('click', () => { const i = $('#updateToken', form); if (i.value.trim()) saveToken(i.value.trim()).then(() => { i.value = ''; }); });
+  if ($('#removeToken', form)) $('#removeToken', form).addEventListener('click', () => saveToken(''));
   const ae = $('#aeTemplates', form);
   if (ae) ae.addEventListener('click', async () => {
     ae.disabled = true;
     toast('info', 'Setting up After Effects templates', 'After Effects opens in the background for a minute.');
     try {
       const r = await api('ae:templates');
-      toast('success', 'After Effects templates ready', r.created.join(', '));
+      const text = [
+        r.direct.length ? `Straight from After Effects: ${r.direct.join(', ')}.` : '',
+        r.converted.length ? `Rendered, then converted: ${r.converted.join(', ')}.` : '',
+        r.none.length ? `Not possible yet: ${r.none.join(', ')}.` : '',
+      ].filter(Boolean).join(' ');
+      if (r.failed) toast('warn', `Templates were not set up: ${r.failed}`, `Rendering still works. ${text}`, 12000);
+      else toast(r.none.length ? 'warn' : 'success', 'After Effects is ready', text, 9000);
     } catch (err) { toast('error', 'Templates could not be created', err.message, 9000); }
     ae.disabled = false;
   });
@@ -1530,6 +1727,7 @@ async function saveSettings() {
     renderLocally: chk('renderLocally'),
     nodeEnabled: chk('nodeEnabled'),
     startWithWindows: chk('startWithWindows'),
+    autoUpdate: chk('autoUpdate'),
     explorerMenu: chk('explorerMenu'),
     minimizeToTray: chk('minimizeToTray'),
     reduceMotion: chk('reduceMotion'),
@@ -1538,6 +1736,7 @@ async function saveSettings() {
     managerUrl: val('managerUrl').trim(),
     port: Number(val('port')) || 47800,
     ffmpegPath: val('ffmpegPath').trim(),
+    stallMinutes: toInt(val('stallMinutes')) ?? 180,
     cacheDir: val('cacheDir').trim(),
     searchDirs: (val('searchDirs') || '').split(/\r?\n/).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean).slice(0, 12),
     shareOnRequest: chk('shareOnRequest'),
@@ -1566,6 +1765,7 @@ async function boot() {
   $('#drawerClose').addEventListener('click', closeDrawer);
   $('#drawerScrim').addEventListener('click', closeDrawer);
   $('#submitBtn').addEventListener('click', submit);
+  $('#updatePill').addEventListener('click', installUpdate);
   renderPick();
 
   window.fg.on('status', applyStatus);
@@ -1588,6 +1788,8 @@ async function boot() {
   schedulePoll();
   const pending = await api('app:pending-file').catch(() => null);
   if (pending) openDrawer(pending);
+  const news = await api('update:news').catch(() => null);
+  if (news) toast('success', `Updated to FrameGrid ${news.version}`, news.notes.split('\n')[0].slice(0, 200), 9000);
 
   // #nodes, #settings or #open=<file> (used by tests and the Explorer menu)
   const hash = decodeURIComponent(location.hash.slice(1));

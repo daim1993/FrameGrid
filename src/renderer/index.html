@@ -17,6 +17,7 @@
       <span class="led" id="farmLed"></span>
       <span id="farmPillText">Starting</span>
     </div>
+    <button class="update-pill" id="updatePill" hidden><i data-icon="retry"></i><span></span></button>
     <div class="titlebar-spacer"></div>
     <div class="win-controls">
       <button class="win-btn" data-win="minimize" aria-label="Minimize"></button>
@@ -27,6 +28,7 @@
 
   <div id="shell">
     <nav id="rail" aria-label="Views">
+      <span class="rail-mark" id="railMark" aria-hidden="true"></span>
       <button class="rail-btn active" data-view="queue"><i data-icon="queue"></i><span>Queue</span></button>
       <button class="rail-btn" data-view="nodes"><i data-icon="rack"></i><span>Nodes</span></button>
       <button class="rail-btn" data-view="settings"><i data-icon="sliders"></i><span>Settings</span></button>
@@ -49,7 +51,7 @@
         </header>
 
         <div id="dropHero" class="drop-hero" hidden>
-          <div class="hero-buckets" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+          <canvas id="heroCanvas" class="hero-canvas" role="img" aria-label="Four PCs rendering one picture together"></canvas>
           <h2>Drop a project here to render it</h2>
           <p>After Effects, Blender, 3ds Max and Unreal Engine projects. FrameGrid reads the scenes and frame range, splits the frames into chunks and sends them to every PC that has the software.</p>
           <div class="hero-actions">
@@ -138,7 +140,9 @@
   <div id="toasts" aria-live="polite"></div>
 
   <script src="icons.js"></script>
+  <script src="motion.js"></script>
   <script src="grid.js"></script>
+  <script src="hero.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

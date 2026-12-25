@@ -12,6 +12,8 @@ const { Locator, baseName, sibling, child, patternRe } = require('./locate');
 const { readProject } = require('../engines/aep-parser');
 
 const MAX_FILES = 200000;
+const MAX_BLOCK = 16 * 1024 * 1024;
+const MAX_OVERLAP = 4096;
 const SEQ_EXT = new Set(['.png', '.jpg', '.jpeg', '.exr', '.tif', '.tiff', '.tga', '.dpx', '.psd', '.bmp', '.cin', '.hdr', '.webp', '.iff', '.sgi', '.jp2', '.vdb', '.abc', '.bgeo', '.obj', '.ply']);
 const MAX_ASSET_EXT = /\.(png|jpe?g|exr|tiff?|tga|bmp|hdr|hdri|psd|dds|ies|vdb|abc|fbx|obj|max|mat|vrmesh|vrscene|vrmap|vrlmap|vrst|xmesh|prt|osl|mov|mp4|avi|gif|cube|3dl|csv|txt|ptx|tx|mtlx|rs|cxr)$/i;
 
@@ -148,25 +150,30 @@ function blenderWanted(info) {
 /** UTF-16LE and ANSI strings in a .max file that look like asset paths. */
 function maxWanted(file) {
   const out = new Set();
-  let buf;
-  try {
-    buf = fs.readFileSync(file);
-  } catch {
-    return [];
-  }
-  const text16 = buf.toString('utf16le');
-  const text8 = buf.toString('latin1');
   const re = /(?:[A-Za-z]:\\|\\\\[^\\\0]+\\)[^\0<>:"|?*\r\n]{1,400}/g;
-  for (const t of [text16, text8]) {
-    let m;
-    re.lastIndex = 0;
-    while ((m = re.exec(t)) !== null) {
-      let candidate = m[0].replace(/[\x00-\x1f].*$/, '').trim();
-      const extMatch = candidate.match(/^(.*?\.[A-Za-z0-9]{2,6})(?![A-Za-z0-9])/);
-      if (!extMatch) continue;
-      candidate = extMatch[1];
-      if (MAX_ASSET_EXT.test(candidate)) out.add(candidate);
+  // Read in overlapping blocks: scenes can be larger than the longest text Node can hold.
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(MAX_BLOCK);
+    for (let pos = 0; ; pos += MAX_BLOCK - MAX_OVERLAP) {
+      const n = fs.readSync(fd, buf, 0, MAX_BLOCK, pos);
+      const block = buf.subarray(0, n);
+      // UTF-16 text can start at an even or an odd byte
+      for (const t of [block.toString('utf16le'), block.subarray(1).toString('utf16le'), block.toString('latin1')]) {
+        let m;
+        re.lastIndex = 0;
+        while ((m = re.exec(t)) !== null) {
+          let candidate = m[0].replace(/[\x00-\x1f].*$/, '').trim();
+          const extMatch = candidate.match(/^(.*?\.[A-Za-z0-9]{2,6})(?![A-Za-z0-9])/);
+          if (!extMatch) continue;
+          candidate = extMatch[1];
+          if (MAX_ASSET_EXT.test(candidate)) out.add(candidate);
+        }
+      }
+      if (n < MAX_BLOCK) break;
     }
+  } finally {
+    fs.closeSync(fd);
   }
   return [...out].map((p) => ({ p, kind: 'file' }));
 }
@@ -201,6 +208,7 @@ function unrealWanted(file) {
  */
 function collectDependencies(engine, projectFile, info, options = {}) {
   let wanted = [];
+  let problem = null; // shown to the user: the list below may be incomplete
   try {
     if (engine === 'aftereffects') wanted = aeWanted(projectFile);
     else if (engine === 'blender') wanted = blenderWanted(info);
@@ -208,6 +216,7 @@ function collectDependencies(engine, projectFile, info, options = {}) {
     else if (engine === 'unreal') wanted = unrealWanted(projectFile);
   } catch (err) {
     wanted = [];
+    problem = err.message || String(err);
   }
   const project = statEntry(projectFile);
   const locator = new Locator({ projectFile, searchDirs: options.searchDirs, pathMaps: options.pathMaps });
@@ -220,6 +229,7 @@ function collectDependencies(engine, projectFile, info, options = {}) {
     missing: missing.map((m) => m.p),
     wanted: missing, // still not found, with their kind, for asking the other farm PCs
     relinked,
+    problem,
     bytes: all.reduce((a, f) => a + f.size, 0),
   };
 }

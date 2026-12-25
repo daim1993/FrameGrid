@@ -34,16 +34,61 @@ function readJson(file, fallback = null) {
   }
 }
 
-function writeJsonAtomic(file, data) {
+/**
+ * Write the whole file or nothing: temp file, flushed to disk, then renamed over the old one.
+ * With `backup`, the previous good version stays next to it as <file>.bak (see readJsonSafe).
+ */
+function writeJsonAtomic(file, data, { backup = false, compact = false } = {}) {
   ensureDir(path.dirname(file));
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  try {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, JSON.stringify(data, null, compact ? 0 : 2));
+      try { fs.fsyncSync(fd); } catch { /* some network drives cannot flush */ }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    fs.rmSync(tmp, { force: true }); // disk full: leave the old file alone
+    throw err;
+  }
+  if (backup) {
+    try { if (fs.statSync(file).size > 2) fs.copyFileSync(file, `${file}.bak`); } catch { /* first save */ }
+  }
   try {
     fs.renameSync(tmp, file);
   } catch (err) {
     // Windows can refuse a rename while an antivirus scanner holds the target. Fall back to copy.
     fs.copyFileSync(tmp, file);
     fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Read a file written with { backup: true }. A damaged file (power cut, full disk) is set aside
+ * as <file>.damaged and the last good version is used instead of silently starting empty.
+ * @returns {{ data: any, recovered: boolean, damaged: boolean }}
+ */
+function readJsonSafe(file, fallback = null) {
+  const parse = (f) => {
+    const data = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, ''));
+    if (!data || typeof data !== 'object') throw new Error('not an object');
+    return data;
+  };
+  let exists = false;
+  try {
+    exists = fs.existsSync(file);
+    return { data: parse(file), recovered: false, damaged: false };
+  } catch { /* missing or damaged */ }
+  if (exists) try { fs.copyFileSync(file, `${file}.damaged`); } catch { /* read-only folder */ }
+  try {
+    const data = parse(`${file}.bak`);
+    // the backup must not be replaced by the damaged file on the next save
+    if (exists) fs.rmSync(file, { force: true });
+    return { data, recovered: true, damaged: exists };
+  } catch {
+    return { data: fallback, recovered: false, damaged: exists };
   }
 }
 
@@ -79,7 +124,9 @@ function broadcastAddress(ip, mask) {
 function primaryIp() {
   const nets = localNetworks();
   const isPrivate = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
-  return (nets.find((n) => isPrivate(n.address)) || nets[0] || { address: '127.0.0.1' }).address;
+  // Hyper-V, WSL, VirtualBox and VPN adapters have private addresses too, but other PCs cannot reach them.
+  const real = nets.filter((n) => !/vethernet|virtual|vmware|vbox|docker|wsl|hyper-v|tailscale|zerotier|hamachi|loopback|^(veth|br-|tun|tap)/i.test(n.name));
+  return (real.find((n) => isPrivate(n.address)) || nets.find((n) => isPrivate(n.address)) || nets[0] || { address: '127.0.0.1' }).address;
 }
 
 function naturalCompare(a, b) {
@@ -225,6 +272,7 @@ module.exports = {
   nowIso,
   ensureDir,
   readJson,
+  readJsonSafe,
   writeJsonAtomic,
   hostname,
   localNetworks,

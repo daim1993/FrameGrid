@@ -1,32 +1,27 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const { IS_WIN, existsSync, listDirNames, programFilesRoots, naturalCompare, run, readJson, writeJsonAtomic, ensureDir } = require('../core/util');
+const { IS_WIN, existsSync, listDirNames, programFilesRoots, naturalCompare } = require('../core/util');
 const { readProject, rewriteFootagePaths } = require('./aep-parser');
 const { mirrorPath } = require('../sync/paths');
+const templates = require('./ae-templates');
+const convert = require('../core/convert');
 
-// "custom: true" templates are created automatically on each PC the first time they are needed.
+// Which template is used for each of these depends on the PC, see ae-templates.js.
 const FORMATS = [
-  { id: 'png', label: 'PNG sequence', ext: 'png', kind: 'sequence', template: 'FrameGrid PNG', custom: true },
-  { id: 'png_alpha', label: 'PNG + alpha', ext: 'png', kind: 'sequence', template: 'FrameGrid PNG Alpha', custom: true },
-  { id: 'jpg', label: 'JPEG sequence', ext: 'jpg', kind: 'sequence', template: 'FrameGrid JPEG', custom: true },
-  { id: 'exr', label: 'OpenEXR sequence', ext: 'exr', kind: 'sequence', template: 'FrameGrid EXR', custom: true },
-  { id: 'tif', label: 'TIFF + alpha', ext: 'tif', kind: 'sequence', template: 'TIFF Sequence with Alpha' },
-  { id: 'psd', label: 'Photoshop sequence', ext: 'psd', kind: 'sequence', template: 'Multi-Machine Sequence' },
-  { id: 'mp4', label: 'MP4 H.264 (one PC)', ext: 'mp4', kind: 'movie', template: 'H.264 - Match Render Settings - 15 Mbps' },
-  { id: 'mov', label: 'QuickTime HQ (one PC)', ext: 'mov', kind: 'movie', template: 'High Quality' },
-  { id: 'mov_alpha', label: 'QuickTime + alpha (one PC)', ext: 'mov', kind: 'movie', template: 'High Quality with Alpha' },
-  { id: 'custom', label: 'My own output template…', ext: null, kind: 'sequence', template: null },
+  { id: 'png', label: 'PNG sequence', ext: 'png', kind: 'sequence' },
+  { id: 'png_alpha', label: 'PNG + alpha', ext: 'png', kind: 'sequence' },
+  { id: 'jpg', label: 'JPEG sequence', ext: 'jpg', kind: 'sequence' },
+  { id: 'exr', label: 'OpenEXR sequence', ext: 'exr', kind: 'sequence' },
+  { id: 'tif', label: 'TIFF + alpha', ext: 'tif', kind: 'sequence' },
+  { id: 'psd', label: 'Photoshop sequence', ext: 'psd', kind: 'sequence' },
+  { id: 'mp4', label: 'MP4 H.264 (one PC)', ext: 'mp4', kind: 'movie' },
+  { id: 'mov', label: 'QuickTime HQ (one PC)', ext: 'mov', kind: 'movie' },
+  { id: 'mov_alpha', label: 'QuickTime + alpha (one PC)', ext: 'mov', kind: 'movie' },
+  { id: 'custom', label: 'My own output template…', ext: null, kind: 'sequence' },
 ];
-
-// [template name, format, extra settings, extra settings required?]
-const CUSTOM_TEMPLATES = [
-  ['FrameGrid PNG', 'PNG Sequence', { Channels: 'RGB' }, false],
-  ['FrameGrid PNG Alpha', 'PNG Sequence', { Channels: 'RGB + Alpha', Color: 'Straight (Unmatted)' }, true],
-  ['FrameGrid JPEG', 'JPEG Sequence', null, false],
-  ['FrameGrid EXR', 'OpenEXR Sequence', { Channels: 'RGB + Alpha' }, false],
-];
+// These need a template that does not come with After Effects, so look what this PC has before the first try.
+const SETUP_FIRST = new Set(['png', 'png_alpha', 'jpg', 'exr']);
 
 function detect() {
   if (!IS_WIN) return [];
@@ -73,112 +68,100 @@ function localizeProject(job, log) {
   log('info', `Linked ${result.changed} footage item(s) to the copies on this PC`);
 }
 
-function templateScript(resultPath) {
-  const defs = JSON.stringify(CUSTOM_TEMPLATES);
-  const out = resultPath.replace(/\\/g, '\\\\');
-  return `// FrameGrid: creates the output module templates FrameGrid uses for PNG/JPEG/EXR.
-(function () {
-  try { app.exitAfterLaunchAndEval = true; } catch (e) {}
-  try { app.beginSuppressDialogs(); } catch (e) {}
-  var created = [], errors = [];
-  function esc(s) { return String(s).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"').replace(/[\\r\\n]+/g, ' '); }
-  try {
-    if (!app.project) { app.newProject(); }
-    var comp = app.project.items.addComp("__FRAMEGRID_TEMPLATES__", 64, 64, 1, 1, 24);
-    var rq = app.project.renderQueue.items.add(comp);
-    var om = rq.outputModule(1);
-    var defs = ${defs};
-    for (var i = 0; i < defs.length; i++) {
-      var name = defs[i][0];
-      try {
-        try { om.setSettings({ "Output Audio": "Off" }); } catch (ea) {}
-        om.setSettings({ "Format": defs[i][1] });
-        if (defs[i][2]) {
-          try {
-            om.setSettings(defs[i][2]);
-          } catch (e0) {
-            if (defs[i][3]) { throw e0; }
-          }
-        }
-        om.saveAsTemplate(name);
-        created.push(name);
-      } catch (e1) {
-        errors.push(name + ": " + e1.toString());
-      }
-    }
-    rq.remove();
-    comp.remove();
-  } catch (e2) {
-    errors.push(e2.toString());
-  }
-  var f = new File("${out}");
-  f.encoding = "UTF-8";
-  f.open("w");
-  var parts = [];
-  for (var c = 0; c < created.length; c++) parts.push('"' + esc(created[c]) + '"');
-  var errs = [];
-  for (var k = 0; k < errors.length; k++) errs.push('"' + esc(errors[k]) + '"');
-  f.write('{"created":[' + parts.join(',') + '],"errors":[' + errs.join(',') + ']}');
-  f.close();
-  try { app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES); } catch (e3) {}
-  try { app.endSuppressDialogs(false); } catch (e4) {}
-  try { app.quit(); } catch (e5) {}
-})();
-`;
+const labelOf = (format) => (FORMATS.find((f) => f.id === format) || FORMATS[0]).label;
+
+function customPlan(job) {
+  const p = job.params || {};
+  return { template: String(p.omTemplate || '').trim(), from: String(p.customExt || 'png').replace(/^\./, ''), to: null, custom: true };
 }
 
-/** Make sure the FrameGrid output templates exist in this PC's After Effects. Runs once per AE version. */
-async function ensureTemplates(install, dataDir, log, force = false) {
-  const key = crypto.createHash('md5').update(install.path.toLowerCase()).digest('hex').slice(0, 10);
-  const marker = path.join(dataDir, 'ae-templates', `${key}.json`);
-  const cached = readJson(marker, null);
-  if (!force && cached && Array.isArray(cached.created) && cached.created.length) return cached;
-  if (!install.afterfx || !existsSync(install.afterfx)) throw new Error('AfterFX.com was not found next to aerender.exe, so FrameGrid could not create its PNG/JPEG/EXR templates.');
-  const work = ensureDir(path.join(dataDir, 'ae-templates'));
-  const resultPath = path.join(work, `result-${key}.json`);
-  const jsx = path.join(work, 'create_templates.jsx');
-  fs.rmSync(resultPath, { force: true });
-  fs.writeFileSync(jsx, templateScript(resultPath), 'utf8');
-  log('info', 'Preparing After Effects output templates on this PC (one time only)…');
-  await run(install.afterfx, ['-noui', '-r', jsx], { timeoutMs: 6 * 60 * 1000 });
-  const result = readJson(resultPath, null);
-  if (!result || !result.created || !result.created.length) {
-    const why = result && result.errors && result.errors.length ? result.errors.join('; ') : 'After Effects did not report back';
-    throw new Error(`Could not create the FrameGrid output templates (${why}). Pick "TIFF + alpha" or "Photoshop sequence", which are built into After Effects.`);
-  }
-  writeJsonAtomic(marker, { ...result, at: new Date().toISOString(), aerender: install.path });
-  log('info', `After Effects templates ready: ${result.created.join(', ')}`);
-  return result;
+/** The best way left on this PC to get the format of this job. */
+function choosePlan(job, install, dataDir, tried = new Set()) {
+  if (job.format === 'custom') return tried.size ? null : customPlan(job);
+  return templates.plansFor(job.format, templates.readReport(install, dataDir), install).find((p) => !tried.has(p.template)) || null;
 }
 
 async function prepare({ job, install, dataDir, log }) {
   localizeProject(job, log);
-  const fmt = FORMATS.find((f) => f.id === job.format);
-  if (!fmt || !fmt.custom) return;
-  const result = await ensureTemplates(install, dataDir, log);
-  if (!result.created.includes(fmt.template)) {
-    throw new Error(`After Effects on this PC could not create the "${fmt.template}" template. Pick "TIFF + alpha" or "Photoshop sequence" instead.`);
+  if (SETUP_FIRST.has(job.format)) await templates.setup(install, dataDir, log);
+  job.plan = choosePlan(job, install, dataDir);
+  if (!job.plan) await nextPlan({ job, install, dataDir, log });
+  if (!job.plan) throw new Error(noTemplate(job, templates.readReport(install, dataDir)));
+}
+
+function noTemplate(job, report) {
+  const found = report && report.all ? ` Templates on this PC: ${report.all.map((t) => t.name).join(', ') || 'none'}.` : '';
+  return `After Effects on this PC has no output template that can be used for ${labelOf(job.format)}.${found} In After Effects, Edit > Templates > Output Module, add one with the format TIFF Sequence.`;
+}
+
+/**
+ * The render failed. When that was because of a missing template, pick another way.
+ * @returns {Promise<boolean>} true = job.plan is a new one, render again
+ */
+async function recover({ job, install, dataDir, log, error }) {
+  if (!templates.isTemplateError(error) || job.format === 'custom') return false;
+  return nextPlan({ job, install, dataDir, log });
+}
+
+async function nextPlan({ job, install, dataDir, log }) {
+  job.tried = job.tried || new Set();
+  if (job.plan) {
+    job.tried.add(job.plan.template);
+    templates.markMissing(install, job.plan.template);
+    log('warn', `After Effects on this PC has no template "${job.plan.template}"`);
   }
+  if (!job.lookedAgain) {
+    // What we knew was wrong (preferences reset, another version) or never looked at: ask After Effects.
+    job.lookedAgain = true;
+    const before = templates.readReport(install, dataDir);
+    const fresh = !!before && Date.now() - before.at < 10 * 60 * 1000;
+    if (!fresh) {
+      const report = await templates.setup(install, dataDir, log, { force: true });
+      for (const t of (report && report.ready) || []) job.tried.delete(t.name); // just made again
+    }
+  }
+  job.plan = choosePlan(job, install, dataDir, job.tried);
+  return !!job.plan;
 }
 
 function build({ job, task, install, stageDir }) {
   const p = job.params || {};
-  const fmt = FORMATS.find((f) => f.id === job.format) || FORMATS[0];
-  const template = fmt.id === 'custom' ? String(p.omTemplate || '').trim() : fmt.template;
-  const ext = fmt.ext || String(p.customExt || 'png').replace(/^\./, '');
+  const plan = job.plan || (job.format === 'custom' ? customPlan(job) : templates.plansFor(job.format, null)[0]);
   const movie = job.kind === 'movie';
-  const out = movie ? path.join(stageDir, `render.${ext}`) : path.join(stageDir, `frame_[#####].${ext}`);
+  const out = movie ? path.join(stageDir, `render.${plan.from}`) : path.join(stageDir, `frame_[#####].${plan.from}`);
 
   const args = ['-project', job.project];
   if (p.comp) args.push('-comp', p.comp);
   else args.push('-rqindex', String(p.rqindex || 1));
   if (task.start != null) args.push('-s', String(task.start), '-e', String(task.end));
   args.push('-output', out);
-  if (template) args.push('-OMtemplate', template);
+  if (plan.template) args.push('-OMtemplate', plan.template);
   if (p.rsTemplate) args.push('-RStemplate', String(p.rsTemplate));
   if (p.continueOnMissing) args.push('-continueOnMissingFootage');
   args.push('-close', 'DO_NOT_SAVE_CHANGES');
   return { exe: install.path, args };
+}
+
+/** Frames are rendered: convert them if After Effects could not write the wanted format itself. */
+async function finish({ job, rendered, stageDir, ffmpegPath, control, say, log }) {
+  const plan = job.plan;
+  if (!plan) return rendered;
+  if (plan.custom) return rendered.map((r) => ({ ...r, ext: convert.realExt(r.file) || r.ext }));
+  if (!plan.to) return rendered;
+  if (job.kind === 'movie') {
+    await convert.convertMovie({ plan, stageDir, ffmpegPath, control, say });
+    return rendered;
+  }
+  if (plan.to === 'exr' && plan.from !== 'exr' && !(plan.depth >= 96)) {
+    log('warn', `"${job.name}": After Effects on this PC has no OpenEXR or 32-bit template, so the EXR files hold 8/16-bit colors without values above white`);
+  }
+  return convert.convertImages({ rendered, plan, stageDir, ffmpegPath, control, say });
+}
+
+/** Settings > Render software: look again and say what works. */
+async function setupTemplates(install, dataDir, log, ffmpegPath) {
+  const report = await templates.setup(install, dataDir, log, { force: true });
+  return templates.summary(report, !!ffmpegPath);
 }
 
 function checkOutput(lines, code) {
@@ -190,7 +173,7 @@ function checkOutput(lines, code) {
 
 function hint(error) {
   if (/No comp was found/i.test(error)) return 'The composition name does not exist in this project. Check spelling (it is case sensitive).';
-  if (/template/i.test(error)) return 'This output template does not exist on that PC. Use a built-in format such as TIFF or Photoshop sequence.';
+  if (templates.isTemplateError(error)) return 'That PC\'s After Effects does not have this output template. Save it there under exactly the same name (Edit > Templates > Output Module), or pick one of the other formats: those work without it.';
   if (/project|file/i.test(error) && /not|unable|cannot/i.test(error)) return 'This PC cannot open the project. Use a shared folder path every PC can reach.';
   return null;
 }
@@ -207,6 +190,8 @@ module.exports = {
   build,
   checkOutput,
   hint,
-  ensureTemplates,
+  recover,
+  finish,
+  setupTemplates,
   localizeProject,
 };

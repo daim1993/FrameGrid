@@ -33,10 +33,22 @@ class Farm extends EventEmitter {
       getLocate: () => ({ enabled: this.settings.value('shareOnRequest') !== false, searchDirs: this.settings.value('searchDirs') || [], pathMaps: this.settings.value('pathMaps') || [] }),
     });
     this.peerReady = null;
+    this.queue = Promise.resolve(); // start, stop and restart run one after the other
+  }
+
+  serial(fn) {
+    const next = this.queue.then(fn);
+    this.queue = next.catch(() => {});
+    return next;
   }
 
   ensurePeer() {
-    if (!this.peerReady) this.peerReady = this.peer.start();
+    if (!this.peerReady) {
+      this.peerReady = this.peer.start().then((port) => {
+        if (!port) this.peerReady = null; // try again next time
+        return port;
+      });
+    }
     return this.peerReady;
   }
 
@@ -45,7 +57,11 @@ class Farm extends EventEmitter {
     this.emit('change');
   }
 
-  async start({ forceRole = null } = {}) {
+  start(options) {
+    return this.serial(() => this.doStart(options));
+  }
+
+  async doStart({ forceRole = null } = {}) {
     await this.ensurePeer();
     const s = this.settings.get();
     this.error = null;
@@ -117,8 +133,13 @@ class Farm extends EventEmitter {
   async startListener(s) {
     this.listener = new Listener({ farmName: s.farmName });
     this.listener.on('error', (err) => this.log('warn', `Manager discovery on UDP 47801: ${err.message}`));
-    this.listener.on('manager', () => this.emit('change'));
-    await this.listener.start();
+    this.listener.on('manager', (m) => {
+      if (!this.seenManagers) this.seenManagers = new Set();
+      if (this.seenManagers.has(m.url)) return; // it calls every 2 seconds, only news matters here
+      this.seenManagers.add(m.url);
+      this.emit('change');
+    });
+    await this.listener.start({ keepTrying: true });
   }
 
   /** In auto mode two PCs can both decide to be manager. The newer, empty one steps down. */
@@ -151,7 +172,11 @@ class Farm extends EventEmitter {
     return pick.url;
   }
 
-  async stop() {
+  stop() {
+    return this.serial(() => this.doStop());
+  }
+
+  async doStop() {
     clearInterval(this.conflictTimer);
     this.conflictTimer = null;
     if (this.node) await this.node.stop();
@@ -163,16 +188,30 @@ class Farm extends EventEmitter {
     this.role = null;
   }
 
-  async restart({ forceRole } = {}) {
-    if (this.restarting) return;
-    this.restarting = true;
-    try {
-      await this.stop();
-      await this.start({ forceRole });
-    } finally {
-      this.restarting = false;
-      this.emit('change');
+  /** Several changes in a row lead to one restart with the newest settings, never to a lost one. */
+  restart({ forceRole } = {}) {
+    if (this.pendingRestart) {
+      this.pendingRestart.forceRole = forceRole;
+      return this.pendingRestart.promise;
     }
+    const pending = { forceRole };
+    this.pendingRestart = pending;
+    pending.promise = this.serial(async () => {
+      this.pendingRestart = null;
+      try {
+        await this.doStop();
+        await this.doStart({ forceRole: pending.forceRole });
+      } finally {
+        this.emit('change');
+      }
+    });
+    return pending.promise;
+  }
+
+  /** Is this PC needed right now (renders, runs the queue, or sends and receives files for a render)? */
+  busy() {
+    return !!(this.node && this.node.current) || !!(this.manager && this.manager.jobs.some((j) => ['rendering', 'encoding'].includes(j.status))) ||
+      Date.now() - this.peer.lastUsed < 15 * 60 * 1000;
   }
 
   async api(method, route, body, timeoutMs = 8000) {

@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const EventEmitter = require('events');
-const { readJson, writeJsonAtomic } = require('./util');
+const { readJsonSafe, writeJsonAtomic, clamp } = require('./util');
 
 const DEFAULTS = Object.freeze({
   // auto: join a manager if one is found on the LAN, otherwise become the manager
@@ -16,10 +16,12 @@ const DEFAULTS = Object.freeze({
   enginePaths: {}, // { blender: 'C:\\...\\blender.exe', ... } overrides auto-detection
   pathMaps: [], // [{ from: '\\\\MAIN\\Projects', to: 'P:\\' }]
   startWithWindows: false,
+  autoUpdate: true, // download new versions from GitHub and install them when this PC is not needed
   minimizeToTray: true,
   reduceMotion: false,
   ffmpegPath: '',
   keepStageOnFail: false,
+  stallMinutes: 180, // stop a render that prints nothing and saves no frame for this long (0 = never)
   cacheDir: '', // where Farm Sync keeps project copies (default: %LOCALAPPDATA%\\FrameGrid\\cache)
   searchDirs: [], // folders to look in when a project names files that are not where it says (remembered from "Find files…")
   shareOnRequest: true, // other farm PCs may fetch media/scene files from this PC when their project needs them
@@ -31,11 +33,30 @@ const DEFAULTS = Object.freeze({
 // Changing any of these restarts the farm services.
 const SERVICE_KEYS = ['role', 'managerUrl', 'farmName', 'token', 'port', 'workerName', 'renderLocally'];
 
+/** Drop values of the wrong type (hand-edited or damaged file), so nothing later has to guard against them. */
+function sanitize(data) {
+  const out = {};
+  for (const [key, def] of Object.entries(DEFAULTS)) {
+    const v = data ? data[key] : undefined;
+    const ok = Array.isArray(def) ? Array.isArray(v) : def && typeof def === 'object' ? v && typeof v === 'object' && !Array.isArray(v) : typeof v === typeof def;
+    out[key] = ok ? v : JSON.parse(JSON.stringify(def));
+  }
+  if (!['auto', 'manager', 'node'].includes(out.role)) out.role = DEFAULTS.role;
+  if (!(Number.isInteger(out.port) && out.port >= 1024 && out.port <= 65500)) out.port = DEFAULTS.port;
+  out.stallMinutes = Number.isFinite(out.stallMinutes) ? clamp(Math.round(out.stallMinutes), 0, 10080) : DEFAULTS.stallMinutes;
+  out.pathMaps = out.pathMaps.filter((m) => m && typeof m.from === 'string' && typeof m.to === 'string');
+  out.searchDirs = out.searchDirs.filter((d) => typeof d === 'string' && d);
+  return out;
+}
+
 class Settings extends EventEmitter {
   constructor(dir) {
     super();
     this.file = path.join(dir, 'settings.json');
-    this.data = { ...DEFAULTS, ...(readJson(this.file, {}) || {}) };
+    const { data, recovered, damaged } = readJsonSafe(this.file, {});
+    this.recovered = recovered;
+    this.damaged = damaged;
+    this.data = sanitize(data);
   }
 
   get() {
@@ -57,9 +78,10 @@ class Settings extends EventEmitter {
     next.managerUrl = String(next.managerUrl || '').trim().replace(/\/+$/, '');
     if (next.managerUrl && !/^https?:\/\//i.test(next.managerUrl)) next.managerUrl = `http://${next.managerUrl}`;
     if (next.managerUrl && !/:\d+$/.test(next.managerUrl.replace(/^https?:\/\//i, ''))) next.managerUrl += `:${next.port}`;
-    this.data = next;
-    writeJsonAtomic(this.file, this.data);
-    const servicesChanged = SERVICE_KEYS.some((k) => JSON.stringify(before[k]) !== JSON.stringify(next[k]));
+    next.stallMinutes = Number.parseInt(next.stallMinutes, 10);
+    this.data = sanitize(next);
+    writeJsonAtomic(this.file, this.data, { backup: true });
+    const servicesChanged = SERVICE_KEYS.some((k) => JSON.stringify(before[k]) !== JSON.stringify(this.data[k]));
     this.emit('change', this.get(), { servicesChanged });
     return this.get();
   }

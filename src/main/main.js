@@ -1,14 +1,17 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, powerSaveBlocker, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, powerSaveBlocker, powerMonitor, safeStorage, Notification } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 
 const { Settings } = require('../core/settings');
 const { Farm } = require('../core/farm');
 const { EngineRegistry, ENGINES, catalog, engineForFile } = require('../engines');
 const { portablePath } = require('../core/shares');
 const { cleanStage } = require('../core/runner');
-const { ensureDir, run } = require('../core/util');
+const { findFfmpeg } = require('../core/encoder');
+const { ensureDir, run, writeJsonAtomic, readJson } = require('../core/util');
+const { Updater } = require('../core/updater');
 const { collectDependencies, addRemote } = require('../sync/deps');
 const { cleanCache, cacheSize, clearCache, askFarm } = require('../sync/transfer');
 
@@ -19,15 +22,20 @@ const SCREENSHOT = (process.argv.find((a) => a.startsWith('--screenshot=')) || '
 app.setAppUserModelId('com.framegrid.renderfarm');
 if (process.env.FRAMEGRID_DATA_DIR) app.setPath('userData', process.env.FRAMEGRID_DATA_DIR);
 
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-}
+const FIRST_INSTANCE = app.requestSingleInstanceLock();
+if (!FIRST_INSTANCE) app.quit();
+
+// One unexpected error must not take a whole night of rendering down with it: write it down and carry on.
+process.on('uncaughtException', (err) => log('error', `Unexpected error: ${err && (err.stack || err.message || err)}`));
+process.on('unhandledRejection', (err) => log('error', `Unexpected error: ${err && (err.stack || err.message || err)}`));
 
 let win = null;
 let tray = null;
 let settings = null;
 let registry = null;
 let farm = null;
+let updater = null;
+let updateNews = null; // { version, notes } right after an update
 let quitting = false;
 let pendingFile = null;
 let blockerId = null;
@@ -61,6 +69,7 @@ async function gatherFiles(file, info) {
     relinked: deps.relinked.slice(0, 100),
     relinkedCount: deps.relinked.length,
     list: deps.files.slice(0, 400).map((f) => ({ path: f.path, size: f.size, at: f.src || null, host: f.host || null })),
+    problem: deps.problem,
     partial: info.engine === 'blender' && !info.installed,
   };
 }
@@ -88,6 +97,7 @@ function openLog(dataDir) {
     if (fs.existsSync(file) && fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, path.join(dir, 'framegrid.old.log'));
   } catch { /* ignore */ }
   logStream = fs.createWriteStream(file, { flags: 'a' });
+  logStream.on('error', () => { logStream = null; }); // disk full or folder gone: keep running without a log file
 }
 
 // ---------------- window ----------------
@@ -107,6 +117,7 @@ function fullStatus() {
     settings: settings ? settings.get() : null,
     installs: registry ? registry.list() : {},
     catalog: catalog(),
+    update: updater ? updater.status() : null,
     maximized: !!(win && !win.isDestroyed() && win.isMaximized()),
   };
 }
@@ -266,7 +277,9 @@ function fileFromArgv(argv) {
 app.on('second-instance', (_e, argv) => {
   showWindow();
   const file = fileFromArgv(argv);
-  if (file) send('open-file', file);
+  if (!file) return;
+  if (win.webContents.isLoading()) pendingFile = file; // the window asks for it when it is ready
+  else send('open-file', file);
 });
 
 // ---------------- IPC ----------------
@@ -300,12 +313,13 @@ function registerIpc() {
       if (!depsCache.has(key)) await gatherFiles(payload.project, await registry.inspect(payload.project));
       const deps = depsCache.get(key);
       if (!deps.project) throw new Error(`Cannot read ${payload.project}`);
+      farm.peer.checkOutput(payload.output.dir);
       farm.peer.share(deps.files);
       body.home = { name: me, url: farm.peer.url(), urls: farm.peer.urls() };
       // `src` (where a moved file really is on this PC) stays here; render PCs only need the project's own path
       body.manifest = { project: deps.project.id, files: deps.files.map(({ src, ...f }) => f), missing: deps.missing };
     }
-    const job = await farm.api('POST', '/api/jobs', body, 30000);
+    const job = await farm.api('POST', '/api/jobs', body, 180000);
     if (payload.transfer === 'sync') farm.peer.addHomeJob(job.id, payload.output);
     log('info', `Submitted "${job.name}"${payload.transfer === 'sync' ? ' (files are sent to the render PCs automatically)' : ''}`);
     return job;
@@ -400,6 +414,10 @@ function registerIpc() {
     return res.canceled ? null : res.filePaths[0];
   });
   handle('shell:open', async (p) => {
+    // folders only: job paths come from other PCs and must never start a program here
+    let dir = false;
+    try { dir = fs.statSync(p).isDirectory(); } catch { throw new Error(`The folder is not there yet, or this PC cannot reach it: ${p}`); }
+    if (!dir) throw new Error(`Not a folder: ${p}`);
     const err = await shell.openPath(p);
     if (err) throw new Error(err);
     return true;
@@ -426,7 +444,23 @@ function registerIpc() {
   handle('ae:templates', async () => {
     const install = (registry.installs.aftereffects || [])[0];
     if (!install) throw new Error('After Effects is not installed on this PC.');
-    return ENGINES.aftereffects.ensureTemplates(install, app.getPath('userData'), log, true);
+    return ENGINES.aftereffects.setupTemplates(install, app.getPath('userData'), log, findFfmpeg(settings.value('ffmpegPath')));
+  });
+  handle('update:check', () => updater.check());
+  handle('update:install', async () => {
+    const status = updater.status();
+    if (status.phase !== 'ready') throw new Error('There is no update to install yet.');
+    await updater.install();
+    return true;
+  });
+  handle('update:token', async (token) => {
+    saveUpdateToken(String(token || '').trim());
+    return updater.check();
+  });
+  handle('update:news', () => {
+    const n = updateNews;
+    updateNews = null;
+    return n;
   });
   handle('node:pause', (paused) => {
     if (farm.node) farm.node.setPaused(paused);
@@ -441,6 +475,98 @@ function registerIpc() {
     return win.isMaximized();
   });
   handle('win:close', () => win && win.close());
+}
+
+// ---------------- updates ----------------
+// The GitHub token (only for a private repository) is encrypted with this Windows account and never sent to the window.
+const tokenFile = () => path.join(app.getPath('userData'), 'update-token.json');
+let updateToken = null;
+
+function readUpdateToken() {
+  if (updateToken != null) return updateToken;
+  updateToken = '';
+  const saved = readJson(tokenFile(), null);
+  if (saved && saved.data) {
+    try {
+      updateToken = safeStorage.decryptString(Buffer.from(saved.data, 'base64'));
+    } catch {
+      log('warn', 'The GitHub access token cannot be read on this Windows account. Enter it again in Settings.');
+    }
+  }
+  return updateToken;
+}
+
+function saveUpdateToken(token) {
+  if (token && !/^[\w-]{20,300}$/.test(token)) throw new Error('That does not look like a GitHub access token.');
+  if (!token) fs.rmSync(tokenFile(), { force: true });
+  else {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('This PC cannot store the token safely.');
+    writeJsonAtomic(tokenFile(), { data: safeStorage.encryptString(token).toString('base64') });
+  }
+  updateToken = token;
+}
+
+/** Can the installer replace the folder FrameGrid runs from without asking Windows for permission? */
+function canReplaceItself(dir) {
+  for (const probe of [`${dir}.probe`, path.join(dir, '.probe')]) {
+    try {
+      fs.mkdirSync(probe);
+      fs.rmdirSync(probe);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Who still needs this PC? The updater asks every few seconds while an update is ready. */
+function updateMayInstall({ wanted }) {
+  const node = farm && farm.node;
+  let why = null;
+  if (!wanted || !farm || farm.phase !== 'running') why = 'FrameGrid is starting';
+  else if (farm.manager && farm.manager.jobs.some((j) => ['queued', 'rendering', 'encoding'].includes(j.status))) why = 'the render queue is finished';
+  else if (Date.now() - farm.peer.lastUsed < 2 * 60 * 1000) why = 'files are sent';
+  else if (node && node.encoding.size) why = 'the MP4 is made';
+  else if (win && !win.isDestroyed() && win.isVisible() && powerMonitor.getSystemIdleTime() < 10 * 60) why = 'you close the window or leave the PC for 10 minutes';
+  else if (!canReplaceItself(path.dirname(process.execPath))) why = 'you click the button (Windows asks for permission here)';
+  // Only a render left: finish this chunk and take no new one, other PCs carry on with the queue.
+  if (node) node.setDraining(!why);
+  if (!why && node && node.current) why = 'the current chunk is rendered';
+  return { ok: !why, why };
+}
+
+async function launchInstaller(file) {
+  const dir = path.dirname(process.execPath);
+  const silent = canReplaceItself(dir);
+  // /D= has to be last and without quotes, also with spaces in the path (NSIS rule)
+  const args = silent ? ['/S', '/UPDATE', ...(win && !win.isDestroyed() && win.isVisible() ? ['/SHOW'] : []), `/D=${dir}`] : [];
+  await new Promise((resolve, reject) => {
+    const child = spawn(file, args, { cwd: path.dirname(file), detached: true, stdio: 'ignore', windowsVerbatimArguments: true });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+  quitting = true;
+  setTimeout(() => app.quit(), 300);
+}
+
+function startUpdater(dataDir) {
+  const pkg = require('../../package.json');
+  const testing = !app.isPackaged && process.env.FRAMEGRID_UPDATE_API; // tests use a stand-in for GitHub
+  updater = new Updater({
+    dataDir,
+    version: VERSION,
+    repo: String(pkg.repository || '').replace(/^github:/, ''),
+    supported: (process.platform === 'win32' && app.isPackaged) || !!testing,
+    apiBase: testing || undefined,
+    log,
+    getToken: readUpdateToken,
+    automatic: () => settings.value('autoUpdate') !== false,
+    canInstall: updateMayInstall,
+    launch: testing ? async () => {} : launchInstaller,
+  });
+  updateNews = updater.settle();
+  updater.on('change', pushStatus);
+  updater.start(testing ? { firstCheckMs: 1500, installEveryMs: 1000 } : {});
 }
 
 // ---------------- Windows integration without an installer ----------------
@@ -466,7 +592,9 @@ async function windowsIntegration() {
   const exe = process.execPath;
   const s = settings.get();
   try {
-    const installed = /\\Program Files( \(x86\))?\\/i.test(exe);
+    const installed = fs.existsSync(path.join(path.dirname(exe), 'Uninstall FrameGrid.exe'));
+    // after moving from another folder, Windows would still start the old copy
+    if (s.startWithWindows) app.setLoginItemSettings({ openAtLogin: true, args: ['--hidden'] });
     if (!installed && s.shortcutsFor !== exe) {
       const opts = { target: exe, cwd: path.dirname(exe), icon: exe, iconIndex: 0, description: 'FrameGrid render farm' };
       shell.writeShortcutLink(path.join(app.getPath('desktop'), 'FrameGrid.lnk'), 'create', opts);
@@ -490,13 +618,21 @@ async function windowsIntegration() {
 
 // ---------------- boot ----------------
 app.whenReady().then(async () => {
+  if (!FIRST_INSTANCE) return;
   const dataDir = app.getPath('userData');
   openLog(dataDir);
   log('info', `FrameGrid ${VERSION} starting`);
   settings = new Settings(dataDir);
   if (!settings.value('keepStageOnFail')) cleanStage(dataDir);
   pendingFile = fileFromArgv(process.argv);
-  setTimeout(() => { try { cleanCache({ root: settings.value('cacheDir') }); } catch { /* busy */ } }, 15000);
+  if (settings.recovered) log('warn', 'The settings file was damaged. The last good copy was restored.');
+  else if (settings.damaged) log('error', 'The settings file was damaged. FrameGrid starts with the default settings.');
+  const tidy = () => {
+    if (farm && farm.node && farm.node.current) return;
+    try { cleanCache({ root: settings.value('cacheDir') }); } catch { /* busy */ }
+  };
+  setTimeout(tidy, 15000);
+  setInterval(tidy, 12 * 3600 * 1000); // farm PCs stay on for weeks
 
   registry = new EngineRegistry({ settings, resourcesDir, dataDir, log });
   const found = Object.entries(registry.available()).map(([id, i]) => `${ENGINES[id].label} ${i.version}`);
@@ -521,17 +657,22 @@ app.whenReady().then(async () => {
       farm.restart().catch((err) => log('error', `Restart failed: ${err.message}`));
     }
   });
-  farm.on('task-start', () => {
-    if (blockerId == null) blockerId = powerSaveBlocker.start('prevent-app-suspension');
-  });
-  farm.on('task-end', ({ result }) => {
-    if (blockerId != null) {
+  // Stay awake while this PC is needed: also as the manager, and while it hands out files or gets frames back.
+  const keepAwake = () => {
+    const busy = farm.busy();
+    if (busy && blockerId == null) blockerId = powerSaveBlocker.start('prevent-app-suspension');
+    else if (!busy && blockerId != null) {
       powerSaveBlocker.stop(blockerId);
       blockerId = null;
     }
+  };
+  setInterval(keepAwake, 20000);
+  farm.on('task-start', keepAwake);
+  farm.on('task-end', ({ result }) => {
     if (result && result.status === 'failed') send('toast', { kind: 'warn', title: 'A chunk failed on this PC', body: result.error });
   });
 
+  startUpdater(dataDir);
   registerIpc();
   createWindow();
   buildTray();
@@ -547,6 +688,7 @@ app.on('window-all-closed', () => {
 
 let stopping = false;
 app.on('will-quit', (e) => {
+  if (updater) updater.stop();
   if (stopping || !farm) return;
   e.preventDefault();
   stopping = true;

@@ -165,6 +165,7 @@ body.view-settings #shell, body.view-nodes #shell { grid-template-columns: var(-
 body.view-settings #rack, body.view-nodes #rack { display: none; }
 
 #rail {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -187,8 +188,12 @@ body.view-settings #rack, body.view-nodes #rack { display: none; }
   transition: background .15s, color .15s;
 }
 .rail-btn i[data-icon] { width: 21px; height: 21px; }
-.rail-btn:hover { color: var(--text); background: var(--panel); }
-.rail-btn.active { color: var(--text); background: var(--panel-2); box-shadow: inset 3px 0 0 var(--amber); }
+.rail-btn:hover { color: var(--text); }
+.rail-btn i[data-icon] { transition: transform .35s var(--ease-spring); }
+.rail-btn:hover i[data-icon] { transform: translateY(-2px); }
+.rail-btn.active { color: var(--text); }
+.rail-btn { position: relative; }
+.rail-mark { position: absolute; left: 10px; right: 10px; top: 0; border-radius: var(--r-band); background: var(--panel-2); box-shadow: inset 3px 0 0 var(--amber); transition: transform .45s var(--ease-out), height .3s; }
 .rail-spacer { flex: 1; }
 .rail-new { color: var(--amber-ink); background: var(--amber); font-weight: 600; }
 .rail-new:hover { background: #ffcd6b; }
@@ -349,12 +354,13 @@ input[type='number'] { font-variant-numeric: tabular-nums; }
 .drop-hero {
   position: relative;
   margin-top: 10px;
-  padding: 64px 48px 54px;
+  padding: 36px 40px 40px;
   border-radius: var(--r-sheet);
   background: linear-gradient(180deg, rgba(28, 37, 54, .55), rgba(22, 29, 43, .3));
   border: 1px dashed #34405a;
   text-align: center;
 }
+.hero-canvas { display: block; width: min(624px, 100%); height: auto; aspect-ratio: 624 / 216; margin: 0 auto; border-radius: 10px; background: #0d121c; box-shadow: 0 24px 60px rgba(0, 0, 0, .45), 0 0 0 1px var(--line); }
 .drop-hero h2 { margin: 26px 0 10px; font-size: 26px; font-stretch: 118%; font-weight: 750; letter-spacing: -.015em; }
 .drop-hero p { margin: 0 auto; max-width: 58ch; color: var(--muted); }
 .hero-actions { margin-top: 26px; display: flex; justify-content: center; gap: 10px; }
@@ -390,7 +396,7 @@ input[type='number'] { font-variant-numeric: tabular-nums; }
 
 /* ---------------- jobs ---------------- */
 .jobs-toolbar { display: flex; align-items: center; justify-content: space-between; margin: 0 0 10px; color: var(--muted); font-size: 13px; }
-.jobs { display: flex; flex-direction: column; gap: 12px; }
+.jobs { position: relative; display: flex; flex-direction: column; gap: 12px; }
 .job {
   position: relative;
   display: grid;
@@ -448,7 +454,8 @@ input[type='number'] { font-variant-numeric: tabular-nums; }
 .job-actions { display: flex; gap: 2px; }
 
 .grid-wrap { position: relative; margin: 14px 0 12px; }
-canvas.frame-grid { display: block; width: 100%; height: 40px; }
+/* 6px of room around the tiles for glow and bucket corners (PAD in grid.js) */
+canvas.frame-grid { display: block; width: calc(100% + 12px); height: 40px; margin: -6px; }
 .grid-tip {
   position: fixed;
   z-index: 60;
@@ -756,6 +763,44 @@ body.drawer-open #toasts { right: min(660px, calc(100% - 400px)); }
 .toast.warn::before { background: var(--amber); }
 .toast .life { position: absolute; left: 0; bottom: 0; height: 2px; background: rgba(255, 255, 255, .15); animation: life linear forwards; }
 @keyframes life { from { width: 100%; } to { width: 0; } }
+
+/* ---------------- updates ---------------- */
+.update-pill { position: relative; overflow: hidden; -webkit-app-region: no-drag; display: flex; align-items: center; gap: 7px; margin-left: 10px; padding: 4px 13px 4px 10px; border: 0; border-radius: 999px; background: rgba(255, 193, 77, .16); color: var(--amber); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; animation: rise .5s var(--ease-out) backwards; }
+.update-pill[hidden] { display: none; }
+.update-pill::before { content: ''; position: absolute; inset: 0; width: var(--p, 100%); background: rgba(255, 193, 77, .16); transition: width .4s; }
+.update-pill > * { position: relative; }
+.update-pill i[data-icon] { width: 14px; height: 14px; }
+.update-pill:not([data-phase="ready"]) { cursor: default; }
+.update-pill[data-phase="ready"]:hover { background: rgba(255, 193, 77, .28); }
+.update-text { margin: 0 0 12px; max-width: 62ch; }
+.update-text.bad { color: var(--amber); }
+.update-bar { height: 5px; margin: 0 0 14px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.update-bar span { display: block; height: 100%; background: var(--amber); transition: width .4s; }
+.update-notes { margin: 0 0 14px; padding: 10px 14px; max-height: 160px; overflow: auto; border-radius: 8px; background: var(--panel-2); white-space: pre-wrap; font-size: 13px; }
+
+/* ---------------- motion ---------------- */
+#flights { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 25; pointer-events: none; }
+.job { transition: border-color .2s, box-shadow .4s; }
+.job:hover { box-shadow: 0 10px 30px rgba(0, 0, 0, .25); }
+.job.celebrate { border-color: color-mix(in srgb, var(--done) 60%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--done) 25%, transparent), 0 14px 50px -12px color-mix(in srgb, var(--done) 45%, transparent); }
+.job.celebrate::after { content: ''; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(105deg, transparent 42%, rgba(255, 255, 255, .1) 49%, rgba(255, 255, 255, .17) 50%, rgba(255, 255, 255, .05) 53%, transparent 60%); transform: translateX(-100%); animation: sheen 1.5s .55s var(--ease-out) forwards; }
+@keyframes sheen { to { transform: translateX(100%); } }
+.icon-btn { transition: background .15s, color .15s, transform .25s var(--ease-spring); }
+.icon-btn:active { transform: scale(.86); }
+.btn.primary i[data-icon] { transition: transform .35s var(--ease-spring); }
+.btn.primary:hover:not(:disabled) i[data-icon] { transform: scale(1.18); }
+.rail-new i[data-icon] { transition: transform .5s var(--ease-spring); }
+.rail-new:hover i[data-icon] { transform: rotate(90deg); }
+/* a view builds up from the top when you open it */
+.view.arrive .view-head, .view.arrive .set-group, .view.arrive .node-card, .view.arrive .add-node-help { animation: rise .55s var(--ease-out) backwards; }
+.view.arrive .node-card:nth-child(2), .view.arrive .set-group:nth-child(1) { animation-delay: .05s; }
+.view.arrive .node-card:nth-child(3), .view.arrive .set-group:nth-child(2) { animation-delay: .1s; }
+.view.arrive .node-card:nth-child(4), .view.arrive .set-group:nth-child(3) { animation-delay: .15s; }
+.view.arrive .node-card:nth-child(n+5), .view.arrive .set-group:nth-child(n+4), .view.arrive .add-node-help { animation-delay: .2s; }
+body.booting #rail { animation: from-left .7s var(--ease-out) backwards; }
+body.booting #rack { animation: from-right .7s .1s var(--ease-out) backwards; }
+@keyframes from-left { from { transform: translateX(-100%); } }
+@keyframes from-right { from { transform: translateX(60px); opacity: 0; } }
 
 /* ---------------- motion preferences ---------------- */
 body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after { animation-duration: .001s !important; animation-iteration-count: 1 !important; transition-duration: .001s !important; }

@@ -10,6 +10,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { URL } = require('url');
+const { pipeline } = require('stream');
 const { readJson, writeJsonAtomic, ensureDir, primaryIp, localNetworks, hostname, uid } = require('../core/util');
 const { storeDir } = require('./paths');
 const { Locator, isAsset } = require('./locate');
@@ -42,8 +43,8 @@ function readBody(req, limit = 4 * 1024 * 1024) {
     req.on('data', (d) => {
       size += d.length;
       if (size > limit) {
+        chunks.length = 0;
         reject(new Error('Request too large'));
-        req.destroy();
         return;
       }
       chunks.push(d);
@@ -70,6 +71,7 @@ class PeerServer {
     this.server = null;
     this.port = null;
     this.saveTimer = null;
+    this.lastUsed = 0; // last file sent or frame received
   }
 
   prune() {
@@ -111,6 +113,16 @@ class PeerServer {
   }
 
   /** Accept frames for this job and write them to its output folder. */
+  /** Call before the job is queued: fails when the output folder cannot be used. */
+  checkOutput(dir) {
+    try {
+      ensureDir(dir);
+      fs.accessSync(dir, fs.constants.W_OK);
+    } catch (err) {
+      throw new Error(`Cannot write to the output folder ${dir} (${err.code || err.message})`);
+    }
+  }
+
   addHomeJob(jobId, output) {
     ensureDir(output.dir);
     this.homeJobs.set(jobId, { dir: output.dir, prefix: output.prefix || '', at: Date.now() });
@@ -153,6 +165,8 @@ class PeerServer {
       if (res.headersSent) return res.destroy();
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: message }));
+      if (!req.complete) req.resume(); // let the sender finish, so it gets this answer and not a reset
+      return undefined;
     };
     try {
       const url = new URL(req.url, 'http://x');
@@ -248,16 +262,15 @@ class PeerServer {
       'X-Size': String(size),
     });
     if (size - start <= 0) return res.end();
-    const stream = fs.createReadStream(file, { start });
-    stream.on('error', () => res.destroy());
-    stream.pipe(res);
+    this.lastUsed = Date.now();
+    pipeline(fs.createReadStream(file, { start }), res, () => {}); // closes the file too when the other PC hangs up
     return undefined;
   }
 
   receiveFrame(req, res, jobId, name, fail) {
     const job = this.homeJobs.get(jobId);
     if (!job) return fail(404, 'This PC did not submit that job');
-    if (!/^[\w\-. ()[\]]{1,200}$/.test(name) || name.includes('..') || name.startsWith('.')) return fail(400, 'Bad file name');
+    if (!name || name.length > 200 || /[<>:"/\\|?*\x00-\x1f]/.test(name) || name.startsWith('.') || /[. ]$/.test(name)) return fail(400, 'Bad file name');
     ensureDir(job.dir);
     const target = path.join(job.dir, name);
     const tmp = path.join(job.dir, `.${name}.${uid()}.part`);
@@ -286,6 +299,7 @@ class PeerServer {
         return fail(500, err.message);
       }
       job.at = Date.now();
+      this.lastUsed = job.at;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('{"ok":true}');
       return undefined;

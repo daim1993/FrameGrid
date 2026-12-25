@@ -60,6 +60,62 @@ function listRenderedMovies(stageDir) {
   return walkFiles(stageDir).filter((f) => MOVIE_EXT.has(extOf(f)));
 }
 
+/**
+ * Was this image written to the end? A program that crashes while saving leaves half a file behind.
+ * @returns {boolean|null} null when the format cannot be checked
+ */
+function isComplete(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const { size } = fs.fstatSync(fd);
+    const read = (pos, len) => {
+      const b = Buffer.alloc(Math.max(0, Math.min(len, size - pos)));
+      return b.subarray(0, fs.readSync(fd, b, 0, b.length, pos));
+    };
+    if (size < 16) return false;
+    const ext = extOf(file);
+    if (ext === 'png') return read(Math.max(0, size - 4096), 4096).includes('IEND');
+    if (ext === 'jpg' || ext === 'jpeg') return read(Math.max(0, size - 4096), 4096).lastIndexOf(Buffer.from([0xff, 0xd9])) >= 0;
+    if (ext === 'tif' || ext === 'tiff') {
+      const h = read(0, 16);
+      const le = h.toString('latin1', 0, 2) === 'II';
+      const u16 = (o) => (le ? h.readUInt16LE(o) : h.readUInt16BE(o));
+      if (u16(2) === 43) return true; // BigTIFF
+      const dir = le ? h.readUInt32LE(4) : h.readUInt32BE(4); // written last by most programs
+      return dir >= 8 && dir < size;
+    }
+    if (ext === 'exr') return exrComplete(read(0, 1024 * 1024), size);
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** The table of line offsets behind the header is filled in when an EXR is closed; zeros mean it never was. */
+function exrComplete(buf, size) {
+  if (buf.length < 9 || buf.readUInt32LE(0) !== 20000630) return false;
+  const multipart = (buf.readUInt32LE(4) & 0x1000) !== 0;
+  const str = (p) => { const e = buf.indexOf(0, p); return e < 0 ? buf.length : e + 1; };
+  let p = 8;
+  for (;;) {
+    while (p < buf.length && buf[p] !== 0) {
+      p = str(str(p)); // attribute name, type
+      if (p + 4 > buf.length) return null;
+      p += 4 + buf.readUInt32LE(p);
+    }
+    p += 1;
+    if (!multipart || buf[p] === 0) break;
+    if (p >= buf.length) return null;
+  }
+  if (multipart) p += 1;
+  if (p + 8 > buf.length) return size > buf.length ? null : false;
+  const first = Number(buf.readBigUInt64LE(p));
+  return first > 0 && first < size;
+}
+
 /** Count frames quickly for live progress. */
 function countRendered(stageDir) {
   try {
@@ -169,6 +225,7 @@ module.exports = {
   extOf,
   parseFrameNumber,
   listRenderedImages,
+  isComplete,
   listRenderedMovies,
   countRendered,
   mapFrames,

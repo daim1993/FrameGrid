@@ -3,7 +3,7 @@
 
 const os = require('os');
 const EventEmitter = require('events');
-const { sleep, primaryIp, hostname, run, IS_WIN } = require('./util');
+const { sleep, primaryIp, hostname, run, uid, IS_WIN } = require('./util');
 const { runTask } = require('./runner');
 
 class RenderNode extends EventEmitter {
@@ -21,9 +21,11 @@ class RenderNode extends EventEmitter {
     this.version = version;
     this.log = log || (() => {});
     this.resolveManager = resolveManager;
+    this.instance = uid('n'); // tells two PCs with the same name apart
     this.running = false;
     this.current = null;
     this.paused = false;
+    this.draining = false; // an update waits: finish the current chunk, take no new one
     this.status = 'starting';
     this.managerUrl = null;
     this.remoteEnabled = true;
@@ -58,6 +60,13 @@ class RenderNode extends EventEmitter {
 
   setPaused(paused) {
     this.paused = !!paused;
+    this.emit('change');
+    this.wake();
+  }
+
+  setDraining(draining) {
+    if (this.draining === !!draining) return;
+    this.draining = !!draining;
     this.emit('change');
     this.wake();
   }
@@ -127,8 +136,8 @@ class RenderNode extends EventEmitter {
         this.log('warn', `Node loop: ${err.message}`);
       }
       await new Promise((resolve) => {
-        this.wakeResolve = resolve;
-        setTimeout(resolve, this.current ? 2000 : 2500);
+        const timer = setTimeout(resolve, this.current ? 2000 : 2500);
+        this.wakeResolve = () => { clearTimeout(timer); resolve(); };
       });
       this.wakeResolve = null;
     }
@@ -149,6 +158,7 @@ class RenderNode extends EventEmitter {
     try {
       hb = await this.api('POST', '/api/nodes/heartbeat', {
         name: this.name,
+        instance: this.instance,
         ip: primaryIp(),
         version: this.version,
         engines,
@@ -168,8 +178,11 @@ class RenderNode extends EventEmitter {
       this.failures = 0;
     } catch (err) {
       this.failures += 1;
+      if (err.status === 409) {
+        this.setStatus('name-taken', err.message);
+        return;
+      }
       this.setStatus(err.status === 401 ? 'denied' : 'offline', err.status === 401 ? 'Wrong farm password' : `Manager not reachable (${err.message})`);
-      if (this.failures >= 3) this.emit('manager-lost', url);
       return;
     }
 
@@ -186,6 +199,7 @@ class RenderNode extends EventEmitter {
     if (!enabled) return this.setStatus('disabled');
     if (!this.remoteEnabled) return this.setStatus('disabled', 'Disabled on the manager');
     if (this.paused) return this.setStatus('paused');
+    if (this.draining) return this.setStatus('updating');
     if (!hasEngines) return this.setStatus('no-engines', 'No render software found on this PC');
 
     const res = await this.api('POST', '/api/tasks/claim', { name: this.name, engines: Object.keys(engines) });
@@ -272,8 +286,8 @@ class RenderNode extends EventEmitter {
         return;
       } catch (err) {
         if (err.status && err.status < 500) return;
-        await sleep(Math.min(10000, 1000 * (attempt + 1)));
         if (!this.running) return;
+        await sleep(Math.min(10000, 1000 * (attempt + 1)));
       }
     }
   }

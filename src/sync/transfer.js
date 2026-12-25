@@ -12,6 +12,23 @@ const { storeDir, workDir, mirrorPath, cacheRoot } = require('./paths');
 
 const PARALLEL = 4;
 
+/** Wait, but notice a cancel within a moment. */
+async function pause(ms, control) {
+  const until = Date.now() + ms;
+  while (Date.now() < until && !(control && control.cancelled)) await sleep(Math.min(250, until - Date.now()));
+}
+
+async function checkSpace(dir, needed) {
+  let free;
+  try {
+    const s = await fs.promises.statfs(dir);
+    free = s.bavail * s.bsize;
+  } catch {
+    return; // not every drive can tell
+  }
+  if (free < needed + 200e6) throw new Error(`not enough disk space in ${dir}: ${(needed / 1e9).toFixed(1)} GB needed, ${(free / 1e9).toFixed(1)} GB free`);
+}
+
 function fileSize(p) {
   try {
     return fs.statSync(p).size;
@@ -88,7 +105,7 @@ async function downloadOne(root, file, order, token, onBytes, control) {
         fs.rmSync(part, { force: true });
         throw err;
       }
-      if (err.status !== 404) await sleep(500 + attempt * 400); // 404: that PC does not have it, try the next one
+      if (err.status !== 404) await pause(500 + attempt * 400, control); // 404: that PC does not have it, try the next one
     }
   }
   fs.rmSync(part, { force: true });
@@ -97,7 +114,7 @@ async function downloadOne(root, file, order, token, onBytes, control) {
   throw new Error(`Could not get ${String(file.path).split(/[\\/]/).pop()}${where}: ${lastErr ? lastErr.message : 'no source'}`);
 }
 
-function placeInWorkspace(root, file, work) {
+async function placeInWorkspace(root, file, work) {
   const target = mirrorPath(work, file.path);
   if (!target) return null;
   if (fileSize(target) === file.size) return target;
@@ -107,7 +124,7 @@ function placeInWorkspace(root, file, work) {
   try {
     fs.linkSync(src, target); // instant, no extra disk space
   } catch {
-    fs.copyFileSync(src, target);
+    await fs.promises.copyFile(src, target); // other file systems: a real copy, without blocking the app
   }
   return target;
 }
@@ -128,6 +145,7 @@ async function syncJob({ job, manifest, sources, extraSources = [], token, onPro
   report();
   const todo = files.filter((f) => fileSize(path.join(storeDir(root), f.id)) !== f.size);
   if (todo.length && log) log('info', `Getting ${todo.length} project file(s) for "${job.name}" (${(total - done) / 1e6 | 0} MB)`);
+  if (todo.length) await checkSpace(storeDir(root), total - done);
   let index = 0;
   let lastReport = 0;
   const onBytes = (n) => {
@@ -166,10 +184,12 @@ async function syncJob({ job, manifest, sources, extraSources = [], token, onPro
   const dirs = new Set();
   const now = new Date();
   for (const f of files) {
-    const target = placeInWorkspace(root, f, work);
+    if (control && control.cancelled) throw new Error('cancelled');
+    const target = await placeInWorkspace(root, f, work);
     if (target) dirs.add(path.dirname(target));
     try { fs.utimesSync(path.join(storeDir(root), f.id), now, now); } catch { /* not important */ }
   }
+  try { fs.utimesSync(work, now, now); } catch { /* keeps the clean-up away from a job in progress */ }
   const projectEntry = files.find((f) => f.id === manifest.project) || files[0];
   return { work, project: mirrorPath(work, projectEntry.path), dirs: [...dirs], bytes: total, downloaded: total - startDone };
 }
@@ -213,7 +233,6 @@ function ping(url, timeoutMs) {
   });
 }
 
-/** The addresses (in order) that answer within a moment. Falls back to the full list if none do. */
 /**
  * Ask every other farm PC whether it has the files this PC is missing.
  * @param {Array<{name, urls: string[]}>} peers
@@ -244,6 +263,7 @@ async function askFarm(peers, want, token, timeoutMs = 6000) {
   return (await Promise.all(peers.filter((p) => p && p.urls && p.urls.length).map(ask))).filter(Boolean);
 }
 
+/** The addresses (in order) that answer within a moment. Falls back to the full list if none do. */
 async function reachable(urls, timeoutMs = 2500) {
   const list = [...new Set((urls || []).filter(Boolean))];
   if (list.length <= 1) return list;
@@ -264,7 +284,7 @@ async function uploadToHome(homeUrl, jobId, name, file, token, control) {
       lastErr = err;
       if (err.code === 'ENOENT') break;
       if (err.status && err.status < 500 && err.status !== 408) break;
-      await sleep(Math.min(15000, 1000 * (attempt + 1)));
+      await pause(Math.min(15000, 1000 * (attempt + 1)), control);
     }
   }
   throw new Error(`Could not send ${name} back to the submitting PC: ${lastErr ? lastErr.message : 'unknown error'}`);

@@ -57,14 +57,20 @@ class Encoder {
       if (!nums.length) throw new Error('No frames found to encode.');
       start = Math.min(...nums);
     }
-    const pattern = path.join(dir, `${prefix}%0${pad}d.${ext}`);
+    // a % in the folder or file name would be read as part of ffmpeg's number pattern
+    const pattern = `${`${dir.replace(/[\\/]+$/, '')}${path.sep}${prefix}`.replace(/%/g, '%%')}%0${pad}d.${ext}`;
     const out = path.join(dir, `${(prefix.replace(/[_.\-\s]+$/, '') || job.name.replace(/\.[^.]+$/, '') || 'render')}.mp4`);
+    const part = `${out}.${process.pid}.part`; // a cut-off MP4 never replaces a good one
     const args = ['-y', '-hide_banner', '-loglevel', 'error', '-framerate', String(job.encode.fps || 30), '-start_number', String(start), '-i', pattern];
     if (ext === 'exr') args.push('-apply_trc', 'iec61966_2_1');
-    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
+    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-f', 'mp4', part);
     this.log('info', `Encoding MP4: ${out}`);
     const res = await run(ffmpeg, args, { timeoutMs: 6 * 60 * 60 * 1000 });
-    if (res.code !== 0) throw new Error((res.stderr || res.stdout || 'ffmpeg failed').trim().split('\n').slice(-3).join(' '));
+    if (res.code !== 0) {
+      fs.rmSync(part, { force: true });
+      throw new Error((res.timedOut ? 'ffmpeg took too long' : res.stderr || res.stdout || 'ffmpeg failed').trim().split('\n').slice(-3).join(' '));
+    }
+    fs.renameSync(part, out);
     return { file: out };
   }
 }

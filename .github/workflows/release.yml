@@ -1,0 +1,62 @@
+# Every push to main with a new "version" in package.json becomes a release.
+# All FrameGrid PCs find it, download it and install it when they are not rendering.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Is this a new version?
+        id: version
+        run: |
+          V=$(node -p "require('./package.json').version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Version $V is already published."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install the build tools
+        run: |
+          npm ci --no-audit --no-fund
+          sudo apt-get update -q
+          sudo apt-get install -yq nsis unzip
+
+      - name: Test
+        run: npm test
+
+      - name: Build the installer
+        if: steps.version.outputs.new == 'true'
+        run: node build/make-installer.mjs
+
+      - name: Publish
+        if: steps.version.outputs.new == 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          git log -1 --pretty=%B > "$RUNNER_TEMP/notes.txt"
+          # created as a draft: PCs only see it when every file is uploaded
+          gh release create "v$V" --draft --target "$GITHUB_SHA" --title "FrameGrid $V" --notes-file "$RUNNER_TEMP/notes.txt" \
+            "dist/FrameGrid-Setup-$V.exe" "dist/FrameGrid-Setup-$V.exe.sha256"
+          gh release edit "v$V" --draft=false --latest

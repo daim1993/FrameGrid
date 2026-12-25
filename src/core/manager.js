@@ -7,13 +7,18 @@ const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
 const { URL } = require('url');
-const { uid, nowIso, readJson, writeJsonAtomic, hostname, clamp, toInt } = require('./util');
+const { uid, nowIso, readJsonSafe, writeJsonAtomic, hostname, clamp, toInt } = require('./util');
 const { Broadcaster } = require('./discovery');
 const { finalFramePath, PREVIEW_EXT } = require('./frames');
 
 const API_VERSION = 2;
 const ENGINE_IDS = ['aftereffects', 'blender', 'max', 'unreal'];
 const OFFLINE_AFTER_MS = Number(process.env.FRAMEGRID_OFFLINE_MS) || 20000;
+const MAX_FRAMES = 1000000; // a typo in the frame range must not eat all memory
+const MAX_CHUNKS = 5000;
+const BODY_LIMIT = 4 * 1024 * 1024;
+const JOB_BODY_LIMIT = 256 * 1024 * 1024; // the file list of a big Unreal project is tens of MB
+const ACTIVE = ['queued', 'rendering', 'paused', 'encoding'];
 const MIN_CHUNK = { aftereffects: 10, blender: 1, max: 2, unreal: 20 };
 
 class HttpError extends Error {
@@ -61,8 +66,11 @@ class Manager extends EventEmitter {
 
   // ---------- persistence ----------
   load() {
-    const data = readJson(this.file, null) || {};
-    this.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    const { data: saved, recovered, damaged } = readJsonSafe(this.file, {});
+    const data = saved || {};
+    if (recovered) this.log('warn', 'The saved render queue was damaged. The last good copy was restored.');
+    else if (damaged) this.log('error', `The saved render queue was damaged and could not be restored. A copy is in ${this.file}.damaged`);
+    this.jobs = (Array.isArray(data.jobs) ? data.jobs : []).filter((j) => j && j.id && j.output && Array.isArray(j.tasks) && ENGINE_IDS.includes(j.engine));
     this.workers = data.workers && typeof data.workers === 'object' ? data.workers : {};
     this.seq = data.seq || 0;
     const now = Date.now();
@@ -72,7 +80,12 @@ class Manager extends EventEmitter {
       w.online = false;
     }
     for (const job of this.jobs) {
-      if (job.status === 'encoding') job.status = 'done';
+      if (!Array.isArray(job.assigned)) job.assigned = [];
+      job.createdAt = String(job.createdAt || '');
+      if (job.status === 'encoding' && !(job.encode && job.encode.status === 'home')) {
+        job.status = 'done';
+        if (job.encode && job.encode.status === 'running') job.encode.status = 'interrupted'; // made again in start()
+      }
       for (const t of job.tasks || []) if (t.seq > this.seq) this.seq = t.seq;
     }
   }
@@ -81,7 +94,7 @@ class Manager extends EventEmitter {
     const write = () => {
       this.saveTimer = null;
       try {
-        writeJsonAtomic(this.file, { version: API_VERSION, seq: this.seq, jobs: this.jobs, workers: this.workers });
+        writeJsonAtomic(this.file, { version: API_VERSION, seq: this.seq, jobs: this.jobs, workers: this.workers }, { backup: true, compact: true });
       } catch (err) {
         this.log('warn', `Could not save farm state: ${err.message}`);
       }
@@ -100,7 +113,13 @@ class Manager extends EventEmitter {
     this.token = token || '';
     this.farmName = farmName;
     return new Promise((resolve, reject) => {
-      this.server = http.createServer((req, res) => this.handle(req, res));
+      this.server = http.createServer((req, res) => {
+        this.handle(req, res).catch((err) => {
+          this.log('error', `API error: ${err.message}`);
+          res.destroy();
+        });
+      });
+      this.server.requestTimeout = 10 * 60 * 1000;
       this.server.on('error', (err) => reject(err));
       this.server.listen(port, '0.0.0.0', () => {
         this.server.removeAllListeners('error');
@@ -112,7 +131,10 @@ class Manager extends EventEmitter {
           getInfo: () => ({ name: hostname(), startedAt: this.startedAt, jobs: this.jobs.length, secure: !!this.token, version: this.version }),
         });
         this.broadcaster.start();
-        this.watchdog = setInterval(() => this.tick(), 3000);
+        this.watchdog = setInterval(() => {
+          try { this.tick(); } catch (err) { this.log('error', `Farm check failed: ${err.stack || err.message}`); }
+        }, 3000);
+        for (const job of this.jobs) if (job.encode && job.encode.status === 'interrupted') this.startEncode(job);
         this.log('info', `Manager listening on port ${port} (farm "${farmName}")`);
         resolve();
       });
@@ -124,12 +146,15 @@ class Manager extends EventEmitter {
     this.watchdog = null;
     if (this.broadcaster) this.broadcaster.stop();
     this.broadcaster = null;
+    const wasRunning = !!this.server && this.server.listening;
     if (this.server) {
       try { this.server.close(); } catch { /* ignore */ }
       if (this.server.closeAllConnections) this.server.closeAllConnections();
     }
     this.server = null;
-    this.save(true);
+    clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    if (wasRunning || this.jobs.length) this.save(true);
   }
 
   // ---------- helpers ----------
@@ -207,6 +232,10 @@ class Manager extends EventEmitter {
     let end = toInt(body.end);
     if ((start == null) !== (end == null)) throw new HttpError(400, 'Enter both the first and the last frame, or leave both empty.');
     if (start != null && start > end) throw new HttpError(400, 'The first frame must be before the last frame.');
+    if (start != null && end - start + 1 > MAX_FRAMES) throw new HttpError(400, `That is ${(end - start + 1).toLocaleString('en-US')} frames. Check the frame range (the limit is ${MAX_FRAMES.toLocaleString('en-US')}).`);
+    const badChar = String(output.prefix ?? '').match(/[<>:"/\\|?*\x00-\x1f]/);
+    if (badChar) throw new HttpError(400, `File names cannot contain ${badChar[0] < ' ' ? 'control characters' : badChar[0]}. Change "File names start with".`);
+    if (String(output.prefix ?? '').startsWith('.')) throw new HttpError(400, 'File names cannot start with a dot.');
     const kind = body.kind === 'movie' ? 'movie' : 'sequence';
     const assigned = Array.isArray(body.assigned) ? body.assigned.filter(Boolean).map(String) : [];
 
@@ -265,7 +294,7 @@ class Manager extends EventEmitter {
         const perNode = engine === 'blender' ? 4 : 3;
         chunk = clamp(Math.ceil(total / (capable * perNode)), MIN_CHUNK[engine] || 1, 250);
       }
-      chunk = Math.min(chunk, total);
+      chunk = Math.min(Math.max(chunk, Math.ceil(total / MAX_CHUNKS)), total);
       job.chunk = chunk;
       for (let s = start; s <= end; s += chunk) {
         job.tasks.push(this.makeTask(job, s, Math.min(s + chunk - 1, end)));
@@ -300,6 +329,12 @@ class Manager extends EventEmitter {
         }
         break;
       case 'cancel':
+        if (!ACTIVE.includes(job.status)) break; // finished in the meantime
+        if (job.status === 'encoding') { // every frame is there, only the MP4 is dropped
+          job.status = 'done';
+          job.encode = { ...job.encode, enabled: false, status: 'cancelled' };
+          break;
+        }
         job.status = 'cancelled';
         job.finishedAt = now;
         for (const t of job.tasks) {
@@ -385,21 +420,24 @@ class Manager extends EventEmitter {
       return;
     }
     if (!this.encoder) return;
+    const encode = job.encode;
     job.encode.status = 'running';
     job.status = 'encoding';
     this.emit('change');
     try {
       const result = await this.encoder.encode(job);
+      if (job.encode !== encode) return; // cancelled meanwhile
       job.encode.status = 'done';
       job.encode.file = result.file;
       this.log('info', `MP4 ready: ${result.file}`);
       this.emit('encode-finished', this.jobView(job));
     } catch (err) {
+      if (job.encode !== encode) return;
       job.encode.status = 'failed';
       job.encode.error = String(err.message || err);
       this.log('warn', `MP4 encode failed for "${job.name}": ${job.encode.error}`);
     }
-    if (this.findJob(job.id)) job.status = 'done';
+    if (this.findJob(job.id) && job.status === 'encoding') job.status = 'done';
     this.save();
     this.emit('change');
   }
@@ -409,11 +447,19 @@ class Manager extends EventEmitter {
     const name = String(body.name || '').trim();
     if (!name) throw new HttpError(400, 'Node name missing');
     const now = Date.now();
-    const isNew = !this.workers[name];
+    const known = this.workers[name];
+    if (known && known.online && known.instance && body.instance && known.instance !== body.instance &&
+        known.ip && body.ip && known.ip !== body.ip && now - (known.lastSeenMs || 0) < OFFLINE_AFTER_MS) {
+      // Two PCs with one name (cloned Windows) would keep taking each other's chunks away.
+      throw new HttpError(409, `Another PC (${known.ip}) already uses the name ${name}. Give this PC its own name in Settings → This PC.`);
+    }
+    const isNew = !known;
     const wasOffline = !isNew && !this.workers[name].online;
     let dirty = isNew || wasOffline;
     const w = this.workers[name] || (this.workers[name] = { name, enabled: true, firstSeen: nowIso(), framesRendered: 0 });
+    if (!Number.isInteger(w.color)) w.color = this.freeColor();
     Object.assign(w, {
+      instance: body.instance || null,
       ip: body.ip || w.ip,
       version: body.version || w.version,
       engines: body.engines || {},
@@ -482,6 +528,14 @@ class Manager extends EventEmitter {
       .filter((j) => j.transfer === 'sync' && j.encode && j.encode.status === 'home' && j.home && j.home.name === name)
       .map((j) => ({ id: j.id, name: j.name, output: j.output, outputExt: j.outputExt, start: j.start, encode: j.encode }));
     return { ok: true, cancel, enabled: w.enabled !== false, farm: this.farmName, managerId: this.instanceId, encode };
+  }
+
+  /** Every PC keeps its colour for good, also when others join or leave. */
+  freeColor() {
+    const used = new Set(Object.values(this.workers).map((w) => w.color));
+    let i = 0;
+    while (used.has(i)) i += 1;
+    return i;
   }
 
   requeue(job, task, reason) {
@@ -564,6 +618,9 @@ class Manager extends EventEmitter {
       this.speed.push({ t: Date.now(), n: published - task.framesDone, job: job.id });
     }
 
+    const missing = (Array.isArray(body.missing) ? body.missing : [])
+      .map((r) => (Array.isArray(r) ? [Math.max(toInt(r[0], NaN), task.start ?? NaN), Math.min(toInt(r[1], NaN), task.end ?? NaN)] : []))
+      .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && s <= e);
     if (job.status === 'cancelled') {
       task.status = 'cancelled';
     } else if (body.status === 'done') {
@@ -571,20 +628,20 @@ class Manager extends EventEmitter {
       task.log = (task.log || []).slice(-15);
       task.framesDone = task.start == null ? published : task.end - task.start + 1;
       task.error = null;
-    } else if (body.status === 'partial' && Array.isArray(body.missing) && body.missing.length) {
+    } else if (body.status === 'partial' && missing.length) {
       // Keep what rendered, queue only the frames that are missing.
       task.status = 'done';
       task.partial = true;
       task.framesDone = published;
       task.error = body.error || 'Some frames were missing';
       const canRetry = task.attempts <= job.maxRetries;
-      for (const [s, e] of body.missing) {
+      for (const [s, e] of missing) {
         const extra = { attempts: task.attempts, failedOn: [...task.failedOn, name], error: task.error };
-        const t = this.makeTask(job, toInt(s), toInt(e), extra);
+        const t = this.makeTask(job, s, e, extra);
         if (!canRetry) Object.assign(t, { status: 'failed', finishedAt: now });
         job.tasks.push(t);
       }
-      this.log('warn', `"${job.name}": ${published} frames saved, missing ${body.missing.map((r) => r.join('-')).join(', ')} ${canRetry ? 're-queued' : 'failed'}`);
+      this.log('warn', `"${job.name}": ${published} frames saved, missing ${missing.map((r) => r.join('-')).join(', ')} ${canRetry ? 're-queued' : 'failed'}`);
     } else {
       task.error = String(body.error || 'Render failed');
       if (!task.failedOn.includes(name)) task.failedOn.push(name);
@@ -604,7 +661,7 @@ class Manager extends EventEmitter {
 
   encodeResult(jobId, body) {
     const job = this.findJob(jobId);
-    if (!job || !job.encode) return { ok: true, ignored: true };
+    if (!job || !job.encode || job.encode.status !== 'home') return { ok: true, ignored: true };
     if (body.ok) {
       job.encode.status = 'done';
       job.encode.file = String(body.file || '');
@@ -758,7 +815,7 @@ class Manager extends EventEmitter {
       if (job && task) current = { jobId: job.id, jobName: job.name, engine: job.engine, start: task.start, end: task.end, framesDone: task.framesDone, sync: task.sync || null };
     }
     return {
-      name: w.name, ip: w.ip, version: w.version, engines: w.engines || {}, sys: w.sys || null,
+      name: w.name, color: Number.isInteger(w.color) ? w.color : null, ip: w.ip, version: w.version, engines: w.engines || {}, sys: w.sys || null,
       status: w.online ? (w.paused ? 'paused' : w.status) : 'offline', online: !!w.online, enabled: w.enabled !== false,
       lastSeen: w.lastSeen, framesRendered: w.framesRendered || 0, current, message: w.message || null,
       peerUrls: w.online ? (w.peerUrls || (w.peerUrl ? [w.peerUrl] : [])) : [], // file server of that PC (Farm Sync)
@@ -777,7 +834,8 @@ class Manager extends EventEmitter {
         else if (t.status === 'running') framesToday += t.framesDone || 0;
       }
     }
-    const recent = this.speed.filter((s) => now - s.t < 2 * 60 * 1000);
+    const working = this.jobs.some((j) => j.tasks.some((t) => t.status === 'running'));
+    const recent = working ? this.speed.filter((s) => now - s.t < 2 * 60 * 1000) : []; // nothing renders: the speed is 0
     const farmFpm = recent.length ? (recent.reduce((a, s) => a + s.n, 0) / Math.max(30, (now - recent[0].t) / 1000)) * 60 : 0;
     return {
       apiVersion: API_VERSION,
@@ -820,13 +878,17 @@ class Manager extends EventEmitter {
   // ---------- HTTP ----------
   async handle(req, res) {
     const send = (status, payload, headers = {}) => {
+      if (res.headersSent || res.destroyed) return res.destroy();
       const body = Buffer.from(JSON.stringify(payload));
       res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': body.length, 'Cache-Control': 'no-store', ...headers });
       res.end(body);
+      if (!req.complete) req.resume(); // read what is still coming, or the other side sees a reset instead of the answer
+      return undefined;
     };
     try {
       const url = new URL(req.url, 'http://x');
-      const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      let parts;
+      try { parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent); } catch { return send(400, { error: 'Bad address' }); }
       if (parts[0] !== 'api') return send(404, { error: 'Not found' });
 
       if (parts[1] === 'ping') {
@@ -837,12 +899,13 @@ class Manager extends EventEmitter {
         if (given !== this.token) return send(401, { error: 'Wrong farm password' });
       }
 
-      const body = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await readBody(req) : {};
       const [, a, b, c] = parts;
+      const body = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await readBody(req, a === 'jobs' && !b ? JOB_BODY_LIMIT : BODY_LIMIT) : {};
 
       if (req.method === 'GET' && a === 'state') return send(200, this.state());
       const conn = { remote: req.socket.remoteAddress, local: req.socket.localAddress };
       if (req.method === 'POST' && a === 'jobs' && !b) return send(201, this.createJob(body, conn));
+      if (req.method === 'POST' && a === 'jobs' && b && c === 'encode-result') return send(200, this.encodeResult(b, body));
       if (req.method === 'POST' && a === 'jobs' && b && c) return send(200, this.jobAction(b, c, body));
       if (req.method === 'DELETE' && a === 'jobs' && b) return send(200, this.jobAction(b, 'delete'));
       if (req.method === 'GET' && a === 'jobs' && b && c === 'preview') {
@@ -864,7 +927,6 @@ class Manager extends EventEmitter {
           return send(404, { error: 'No file list for this job' });
         }
       }
-      if (req.method === 'POST' && a === 'jobs' && b && c === 'encode-result') return send(200, this.encodeResult(b, body));
       if (req.method === 'GET' && a === 'tasks' && b && c === 'log') {
         const { task } = this.findTask(b);
         if (!task) return send(404, { error: 'Chunk not found' });
@@ -883,15 +945,15 @@ class Manager extends EventEmitter {
   }
 }
 
-function readBody(req) {
+function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (d) => {
       size += d.length;
-      if (size > 4 * 1024 * 1024) {
+      if (size > limit) {
+        chunks.length = 0;
         reject(new HttpError(413, 'Request too large'));
-        req.destroy();
         return;
       }
       chunks.push(d);

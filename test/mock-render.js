@@ -54,10 +54,12 @@ function png(frame) {
 }
 
 async function main() {
+  if (process.env.MOCK_HANG) { console.log('mock hangs'); setInterval(() => {}, 1000); return; }
   console.log(`MOCK render ${start}-${end} -> ${stageDir}`);
   for (let f = start; f <= end; f += 1) {
     if (f === failAt) {
       console.error(`Error: mock crash at frame ${f}`);
+      if (process.env.MOCK_CUT) fs.writeFileSync(path.join(stageDir, `frame_${String(f).padStart(5, '0')}.${ext}`), png(f).subarray(0, 90)); // died while saving
       process.exit(3);
     }
     await new Promise((r) => setTimeout(r, delay));
@@ -65,6 +67,7 @@ async function main() {
     fs.writeFileSync(name, png(f));
     console.log(`Fra:${f} saved ${name}`);
   }
+  if (process.env.MOCK_ORPHAN) require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit', detached: true }).unref();
   console.log('Mock render finished');
 }
 

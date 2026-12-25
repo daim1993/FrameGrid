@@ -65,14 +65,22 @@ class Listener extends EventEmitter {
     this.farmName = farmName;
     this.socket = null;
     this.seen = new Map();
+    this.retry = null;
+    this.closed = false;
   }
 
-  start() {
+  /** Opens the port; when it is taken (another program, sleep/resume) `keepTrying` opens it again later. */
+  start({ keepTrying = false } = {}) {
     return new Promise((resolve) => {
       this.socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
       this.socket.on('error', (err) => {
+        const closed = this.closed;
         this.stop();
         resolve(false);
+        if (keepTrying && !closed) {
+          this.closed = false;
+          this.retry = setTimeout(() => this.start({ keepTrying }), 5000);
+        }
         if (this.listenerCount('error')) this.emit('error', err);
       });
       this.socket.on('message', (msg, rinfo) => {
@@ -99,6 +107,9 @@ class Listener extends EventEmitter {
   }
 
   stop() {
+    this.closed = true;
+    clearTimeout(this.retry);
+    this.retry = null;
     if (this.socket) {
       try { this.socket.close(); } catch { /* ignore */ }
     }

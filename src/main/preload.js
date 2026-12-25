@@ -10,6 +10,7 @@ const INVOKE = new Set([
   'settings:get', 'settings:set',
   'engines:rescan', 'ae:templates', 'cache:info', 'cache:clear',
   'node:pause',
+  'update:check', 'update:install', 'update:token', 'update:news',
   'win:minimize', 'win:maximize', 'win:close',
 ]);
 const EVENTS = new Set(['status', 'farm-dirty', 'toast', 'log', 'open-file', 'settings']);
